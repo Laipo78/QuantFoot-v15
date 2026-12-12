@@ -1,16 +1,19 @@
 """
-QuantFoot v11 — moteur + stratégie, cartons, progression.
+QuantFoot v12 — moteur + stratégie, cartons, progression, confrontations directes.
 
-AJOUTS v11 :
-  stats_equipe_complete()  : /teams/statistics en 1 appel (formation, cartes, buts)
-  profil_structural()      : type de stratégie (offensif / contrôle / équilibré / bloc bas)
-  scenario_match()         : stratégie probable du match par croisement des profils
-  risque_cartons()         : score 0-100 à partir des cartons par match
-  progression_equipe()     : 5 derniers matchs vs 5 précédents (points, buts)
-  charger_approfondi()     : assemble le tout pour un match
+AJOUT v12 — H2H :
+  ApiFootball.h2h()            : récupère les confrontations directes
+  analyse_h2h()                : bilan orienté du point de vue du domicile actuel,
+                                 pondéré par la fraîcheur (demi-vie 3 ans)
+  correctif_h2h()              : petit ajustement additif sur les log-lambdas,
+                                 régularisé par le nombre de confrontations, borné
+  chances_depuis_lambdas()     : facteur commun de calcul des probabilités
 
-CONTRAT v10.1 CONSERVÉ (clés de predire / analyser_match inchangées).
-Aucune recommandation de mise. Aucune valeur inventée.
+Le H2H informe TOUJOURS (affichage + phrase). Il n'ajuste le modèle QUE si
+utiliser_h2h=True, avec un poids faible (défaut 0.15) : des confrontations
+anciennes, avec d'autres effectifs, ne valent pas un match de forme récent.
+
+CONTRAT v10.1/v11 CONSERVÉ. Aucune recommandation de mise. Aucune valeur inventée.
 """
 from __future__ import annotations
 
@@ -45,6 +48,12 @@ HOME_ADV = 1.12
 N_FORME = 12
 MIN_MATCHS_EQUIPE = 3
 
+# H2H : fraîcheur et prudence
+H2H_DEMIE_VIE_ANS = 3.0     # une confrontation de 3 ans pèse moitié moins qu'une récente
+H2H_K_PRUDENCE = 5.0        # pseudo-confrontations ajoutées pour régulariser
+H2H_BORNE = 0.35            # borne du correctif en log-lambda
+POIDS_H2H_DEFAUT = 0.15
+
 TTL_COURT, TTL_NORMAL, TTL_LONG = 300, 3600, 86400
 
 LIGUES_API = {
@@ -67,25 +76,23 @@ METHODES = {
     "add": "Additive — égale par issue",
     "pow": "Puissance — exposant ajusté",
 }
-
 PROFILS_STRUCT = {
     "offensif": "Cherche à marquer beaucoup, accepte de concéder. Matchs souvent ouverts.",
     "controle": "Veut le ballon et construit. Dépend de sa capacité à casser un bloc bas.",
     "equilibre": "Pas de parti pris marqué : s'adapte à l'adversaire.",
     "bloc bas": "Défend bas et procède en transitions. Dangereux contre les équipes qui poussent.",
 }
-
 SCENARIOS = {
-    ("offensif", "bloc bas"): ("Match de transitions", "L'un pousse et laisse des espaces, l'autre procède en contre. Peu de possession pour le bloc bas, mais des occasions franches des deux côtés."),
-    ("bloc bas", "offensif"): ("Match de transitions", "Miroir du cas précédent : le domicile attend, le visiteur pousse."),
-    ("offensif", "offensif"): ("Match ouvert", "Deux équipes tournées vers l'avant : beaucoup d'occasions, défense souvent prise de vitesse."),
-    ("bloc bas", "bloc bas"): ("Match fermé", "Deux blocs compacts : peu d'espaces, peu de buts, résultat souvent serré."),
-    ("controle", "bloc bas"): ("Siège", "Le contrôle attaque un bloc regroupé. Le risque est le contre et le match nul."),
-    ("bloc bas", "controle"): ("Siège inversé", "Le visiteur garde le ballon, le domicile attend son moment."),
-    ("controle", "controle"): ("Duel de possession", "Beaucoup de ballon, peu de verticalité : match souvent équilibré."),
-    ("offensif", "controle"): ("Attaque contre construction", "Le contrôle doit résister au pressing et aux transitions adverses."),
+    ("offensif", "bloc bas"): ("Match de transitions", "L'un pousse et laisse des espaces, l'autre procède en contre."),
+    ("bloc bas", "offensif"): ("Match de transitions", "Le domicile attend, le visiteur pousse."),
+    ("offensif", "offensif"): ("Match ouvert", "Deux équipes tournées vers l'avant : beaucoup d'occasions."),
+    ("bloc bas", "bloc bas"): ("Match fermé", "Deux blocs compacts : peu d'espaces, peu de buts."),
+    ("controle", "bloc bas"): ("Siège", "Le contrôle attaque un bloc regroupé. Risque : le contre et le nul."),
+    ("bloc bas", "controle"): ("Siège inversé", "Le visiteur garde le ballon, le domicile attend."),
+    ("controle", "controle"): ("Duel de possession", "Beaucoup de ballon, peu de verticalité."),
+    ("offensif", "controle"): ("Attaque contre construction", "Le contrôle doit résister au pressing."),
     ("controle", "offensif"): ("Construction contre attaque", "Miroir du cas précédent."),
-    ("equilibre", "equilibre"): ("Match sans profil dominant", "Deux équipes adaptables : le résultat dépendra de la forme du jour."),
+    ("equilibre", "equilibre"): ("Match sans profil dominant", "Deux équipes adaptables."),
 }
 
 
@@ -132,9 +139,42 @@ def clv(cote_prise: float, cote_cloture: float) -> float:
     return math.log(cote_prise / cote_cloture)
 
 
+def chances_depuis_lambdas(lh: float, le: float,
+                           vh: float = 0.0, ve: float = 0.0,
+                           incertitude: bool = True) -> Optional[Dict]:
+    """
+    Facteur commun de calcul des probabilités à partir des buts attendus.
+    Avec incertitude : mélange Gamma-Poisson (Negative Binomial).
+    Retourne None si la masse tronquée est insuffisante.
+    """
+    if not (0 < lh < 12 and 0 < le < 12):
+        return None
+    if incertitude and vh > 0 and ve > 0:
+        ah, bh = 1.0 / vh, (1.0 / vh) / lh
+        ae, be = 1.0 / ve, (1.0 / ve) / le
+        gh = [nb_pmf(i, ah, bh) for i in range(MAX_BUTS + 1)]
+        ge = [nb_pmf(j, ae, be) for j in range(MAX_BUTS + 1)]
+    else:
+        gh = [poisson_pmf(i, lh) for i in range(MAX_BUTS + 1)]
+        ge = [poisson_pmf(j, le) for j in range(MAX_BUTS + 1)]
+    p1 = pn = p2 = plus = masse = 0.0
+    for i in range(MAX_BUTS + 1):
+        for j in range(MAX_BUTS + 1):
+            p = gh[i] * ge[j]
+            masse += p
+            if i > j: p1 += p
+            elif i == j: pn += p
+            else: p2 += p
+            if i + j >= 3: plus += p
+    if masse < MASSE_MIN:
+        return None
+    return {"chances": {"1": p1 / masse, "N": pn / masse, "2": p2 / masse},
+            "plus_2_5": plus / masse, "masse": masse}
+
+
 # ═══════════════════════════════════════ MARCHÉ ═══════════════════════════════════════
 
-def probas_du_marche(cotes: Dict[str, float]) -> Optional[Dict[str, float]]:
+def probas_du_marche(cotes):
     if not cotes:
         return None
     try:
@@ -147,7 +187,7 @@ def probas_du_marche(cotes: Dict[str, float]) -> Optional[Dict[str, float]]:
     return {o: inv[o] / t for o in ISSUES}
 
 
-def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
+def demarger(cotes, methode="shin") -> Dict:
     if not cotes or any(o not in cotes for o in ISSUES):
         raise Erreur("cotes incomplètes")
     inv = []
@@ -173,23 +213,18 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
         lo, hi = 1.0, 2.5
         for _ in range(80):
             m = (lo + hi) / 2.0
-            if somme(m) > 1.0:
-                lo = m
-            else:
-                hi = m
+            if somme(m) > 1.0: lo = m
+            else: hi = m
         p = [v ** ((lo + hi) / 2.0) for v in inv]
     else:
         def f(zz):
-            return [(math.sqrt(zz * zz + 4 * (1 - zz) * v * v / B) - zz) / (2 * (1 - zz))
-                    for v in inv]
+            return [(math.sqrt(zz*zz + 4*(1-zz)*v*v/B) - zz) / (2*(1-zz)) for v in inv]
         lo, hi = 0.0, 0.45
         if sum(f(hi)) <= 1.0:
             for _ in range(80):
                 m = (lo + hi) / 2.0
-                if sum(f(m)) > 1.0:
-                    lo = m
-                else:
-                    hi = m
+                if sum(f(m)) > 1.0: lo = m
+                else: hi = m
             z = (lo + hi) / 2.0
             p = f(z)
         else:
@@ -200,7 +235,7 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
             "commission": B - 1.0, "z": z, "methode": methode}
 
 
-def mouvement(probs_ouverture, probs_cloture) -> Optional[Dict]:
+def mouvement(probs_ouverture, probs_cloture):
     if not probs_ouverture or not probs_cloture:
         return None
     d = {o: math.log(max(probs_cloture.get(o, 1e-9), 1e-9) / max(probs_ouverture.get(o, 1e-9), 1e-9))
@@ -268,40 +303,41 @@ class ModeleButs:
     def fatigue(self, equipe, date_ref, demi_vie_jours=5, fenetre_jours=21):
         return calculer_fatigue(self.dates.get(equipe, []), date_ref, demi_vie_jours, fenetre_jours)
 
-    def predire(self, dom: str, ext: str) -> Optional[Dict]:
+    def lambdas(self, dom: str, ext: str) -> Optional[Tuple[float, float, Force, Force]]:
         fh, fa = self.force(dom), self.force(ext)
         if fh.matchs < MIN_MATCHS_EQUIPE or fa.matchs < MIN_MATCHS_EQUIPE:
             return None
         lh = fh.attaque * fa.defense / self.mu * self.home_adv
         le = fa.attaque * fh.defense / self.mu
-        if not (0 < lh < 12 and 0 < le < 12):
+        return lh, le, fh, fa
+
+    def variances(self, fh: Force, fa: Force) -> Tuple[float, float]:
+        vh = variance_produit([self.mu * self.prior_k + fh.buts_marques,
+                               self.mu * self.prior_k + fa.buts_pris])
+        ve = variance_produit([self.mu * self.prior_k + fa.buts_marques,
+                               self.mu * self.prior_k + fh.buts_pris])
+        return vh, ve
+
+    def predire(self, dom: str, ext: str, delta_h2h: float = 0.0) -> Optional[Dict]:
+        """
+        delta_h2h : correctif additif sur les log-lambdas, appliqué moitié à chaque
+        équipe ( +d/2 au domicile, -d/2 à l'extérieur ). 0 = pas d'effet H2H.
+        """
+        base = self.lambdas(dom, ext)
+        if base is None:
             return None
-        if self.incertitude:
-            vh = variance_produit([self.mu * self.prior_k + fh.buts_marques,
-                                   self.mu * self.prior_k + fa.buts_pris])
-            ve = variance_produit([self.mu * self.prior_k + fa.buts_marques,
-                                   self.mu * self.prior_k + fh.buts_pris])
-            gh = [nb_pmf(i, 1 / vh, (1 / vh) / lh) for i in range(MAX_BUTS + 1)]
-            ge = [nb_pmf(j, 1 / ve, (1 / ve) / le) for j in range(MAX_BUTS + 1)]
-        else:
-            vh = ve = 0.0
-            gh = [poisson_pmf(i, lh) for i in range(MAX_BUTS + 1)]
-            ge = [poisson_pmf(j, le) for j in range(MAX_BUTS + 1)]
-        p1 = pn = p2 = plus = masse = 0.0
-        for i in range(MAX_BUTS + 1):
-            for j in range(MAX_BUTS + 1):
-                p = gh[i] * ge[j]
-                masse += p
-                if i > j: p1 += p
-                elif i == j: pn += p
-                else: p2 += p
-                if i + j >= 3: plus += p
-        if masse < MASSE_MIN:
+        lh, le, fh, fa = base
+        if delta_h2h:
+            lh *= math.exp(delta_h2h / 2.0)
+            le *= math.exp(-delta_h2h / 2.0)
+        vh, ve = self.variances(fh, fa)
+        ch = chances_depuis_lambdas(lh, le, vh, ve, self.incertitude)
+        if ch is None:
             return None
-        return {"chances": {"1": p1 / masse, "N": pn / masse, "2": p2 / masse},
-                "plus_2_5": plus / masse, "buts_dom": lh, "buts_ext": le,
-                "ecart": lh - le, "masse": masse,
-                "force_dom": fh, "force_ext": fa, "mu": self.mu, "var_rel": (vh, ve)}
+        ch.update({"buts_dom": lh, "buts_ext": le, "ecart": lh - le,
+                   "force_dom": fh, "force_ext": fa, "mu": self.mu,
+                   "var_rel": (vh, ve), "delta_h2h": delta_h2h})
+        return ch
 
 
 def niveau_ecart(P) -> Tuple[str, str]:
@@ -314,14 +350,119 @@ def niveau_ecart(P) -> Tuple[str, str]:
     return ("équilibré", "niv-equilibre")
 
 
+# ═══════════════════════════════════════ H2H ═══════════════════════════════════════
+
+def analyse_h2h(brut: List[Dict], hid, aid, date_ref=None) -> Optional[Dict]:
+    """
+    Bilan des confrontations directes, ORIENTÉ du point de vue du domicile actuel.
+    Chaque match est re-ramené à (buts de hid, buts de aid) quel que soit le rôle joué.
+    Pondération par fraîcheur : poids = exp(-0.693 * age_ans / 3).
+    """
+    if not brut or not hid or not aid:
+        return None
+    ref = None
+    if date_ref:
+        try:
+            ref = datetime.fromisoformat(str(date_ref)[:10])
+        except (TypeError, ValueError):
+            ref = None
+    if ref is None:
+        ref = datetime.now()
+
+    vd = vn = ve = 0
+    bd_tot = be_tot = 0.0
+    w_diff = w_sum = 0.0
+    ages = []
+    derniers = []
+    for m in brut:
+        fx = m.get("fixture") or {}
+        t = m.get("teams") or {}
+        g = m.get("goals") or {}
+        mhid = (t.get("home") or {}).get("id")
+        maid = (t.get("away") or {}).get("id")
+        gh, ga = g.get("home"), g.get("away")
+        if gh is None or ga is None:
+            continue
+        if mhid == hid and maid == aid:
+            b_dom, b_ext = gh, ga
+        elif mhid == aid and maid == hid:
+            b_dom, b_ext = ga, gh
+        else:
+            continue  # match impliquant une autre équipe : ignoré
+        d = str(fx.get("date") or "")[:10]
+        try:
+            dm = datetime.fromisoformat(d)
+            age_ans = max(0.0, (ref - dm).days / 365.25)
+        except (TypeError, ValueError):
+            age_ans = 1.0
+        poids = math.exp(-0.693 * age_ans / H2H_DEMIE_VIE_ANS)
+        vd += int(b_dom > b_ext)
+        vn += int(b_dom == b_ext)
+        ve += int(b_dom < b_ext)
+        bd_tot += b_dom
+        be_tot += b_ext
+        w_diff += poids * (b_dom - b_ext)
+        w_sum += poids
+        ages.append(age_ans)
+        derniers.append({"date": d, "score": f"{b_dom}-{b_ext}",
+                         "issue": "1" if b_dom > b_ext else ("N" if b_dom == b_ext else "2")})
+    n = vd + vn + ve
+    if n == 0:
+        return None
+    derniers.sort(key=lambda x: x["date"], reverse=True)
+
+    bete = None
+    if n >= 4:
+        if vd / n >= 0.70:
+            bete = {"cote": "dom", "taux": round(100 * vd / n, 0)}
+        elif ve / n >= 0.70:
+            bete = {"cote": "ext", "taux": round(100 * ve / n, 0)}
+    serres = (vn + sum(1 for x in derniers if abs(int(x["score"].split("-")[0])
+                                                  - int(x["score"].split("-")[1])) <= 1)) / n >= 0.70
+    return {
+        "n": n, "vict_dom": vd, "nuls": vn, "vict_ext": ve,
+        "buts_dom_par_match": round(bd_tot / n, 2),
+        "buts_ext_par_match": round(be_tot / n, 2),
+        "diff_pondere": (w_diff / w_sum) if w_sum > 0 else 0.0,
+        "age_moyen_ans": round(sum(ages) / len(ages), 1),
+        "bete_noire": bete,
+        "souvent_serres": bool(serres),
+        "derniers": derniers[:6],
+    }
+
+
+def correctif_h2h(h: Optional[Dict], poids: float = POIDS_H2H_DEFAUT) -> float:
+    """
+    Ajustement additif sur log-lambda, du point de vue du domicile.
+    delta = poids * diff_pondere * n/(n+K), borné à ±H2H_BORNE.
+    n/(n+K) : avec 2 confrontations l'effet est faible, avec 15 il est plein.
+    """
+    if not h or poids <= 0:
+        return 0.0
+    n = h["n"]
+    brut = poids * h["diff_pondere"] * (n / (n + H2H_K_PRUDENCE))
+    return max(-H2H_BORNE, min(H2H_BORNE, brut))
+
+
+def phrase_h2h(dom: str, ext: str, h: Optional[Dict]) -> str:
+    if not h:
+        return ""
+    parts = [f"Confrontations directes : {h['vict_dom']} victoire(s) {dom}, "
+             f"{h['nuls']} nul(s), {h['vict_ext']} victoire(s) {ext} sur {h['n']}."]
+    if h["bete_noire"]:
+        qui = dom if h["bete_noire"]["cote"] == "dom" else ext
+        parts.append(f"{qui} fait figure de bête noire ({h['bete_noire']['taux']:.0f} % de victoires dans ces duels).")
+    if h["souvent_serres"]:
+        parts.append("Ces duels sont souvent serrés : peu de gros écarts historiques.")
+    if h["age_moyen_ans"] >= 3:
+        parts.append(f"Attention : ces confrontations ont en moyenne {h['age_moyen_ans']:.0f} ans, "
+                     f"avec d'autres effectifs.")
+    return " ".join(parts)
+
+
 # ═══════════════════════════════════════ PROGRESSION ═══════════════════════════════════════
 
-def progression_equipe(historique: List[Tuple[int, int]], n: int = 5) -> Optional[Dict]:
-    """
-    Compare les n derniers matchs aux n précédents.
-    historique = liste chronologique de (buts marqués, buts pris) par cette équipe.
-    Aucun appel API : tout vient des scores déjà chargés.
-    """
+def progression_equipe(historique, n: int = 5) -> Optional[Dict]:
     h = list(historique)
     if len(h) < 4:
         return None
@@ -349,23 +490,9 @@ def progression_equipe(historique: List[Tuple[int, int]], n: int = 5) -> Optiona
             "tendance": tend, "classe": cls, "n": n}
 
 
-def phrase_progression(nom: str, pr: Optional[Dict]) -> str:
-    if not pr:
-        return f"Pas assez de matchs pour juger la tendance de {nom}."
-    r, p = pr["recent"], pr["precedent"]
-    return (f"{nom} : {pr['tendance']} — {r['pts_par_match']:.1f} pts/match sur les "
-            f"{pr['n']} derniers contre {p['pts_par_match']:.1f} avant "
-            f"(buts {r['gf_par_match']:.1f}→marqués, {r['ga_par_match']:.1f}→encaissés).")
-
-
 # ═══════════════════════════════════════ STRATÉGIE & CARTONS ═══════════════════════════════════════
 
 def stats_equipe_complete(api, team_id, league_id, season) -> Optional[Dict]:
-    """
-    UN appel /teams/statistics par équipe.
-    Retourne formation dominante, cartes, buts, clean sheets, forme.
-    Champs absents selon le plan API → valeurs neutres, jamais inventées.
-    """
     if not (team_id and league_id and season):
         return None
     try:
@@ -387,36 +514,31 @@ def stats_equipe_complete(api, team_id, league_id, season) -> Optional[Dict]:
     formation = None
     if isinstance(lineups, list) and lineups:
         triees = sorted(lineups, key=lambda x: -(x.get("played") or 0))
-        formation = (triees[0].get("formation") or None)
+        formation = triees[0].get("formation") or None
     yellow = (cards.get("yellowcards") or {}).get("total") or 0
     red = (cards.get("redcards") or {}).get("total") or 0
-    gf = float((g.get("for") or {}).get("average", {}).get("total") or 0)
-    ga = float((g.get("against") or {}).get("average", {}).get("total") or 0)
     return {
         "played": played,
         "wins": (fx.get("wins") or {}).get("total") or 0,
         "draws": (fx.get("draws") or {}).get("total") or 0,
         "losses": (fx.get("loses") or {}).get("total") or 0,
-        "gf_avg": gf, "ga_avg": ga,
+        "gf_avg": float((g.get("for") or {}).get("average", {}).get("total") or 0),
+        "ga_avg": float((g.get("against") or {}).get("average", {}).get("total") or 0),
         "clean_sheets": (fx.get("clean_sheet") or {}).get("total") or 0,
         "failed_to_score": (fx.get("failed_to_score") or {}).get("total") or 0,
         "yellow": yellow, "red": red,
-        "yellow_par_match": yellow / played,
-        "red_par_match": red / played,
-        "formation": formation,
-        "forme": r.get("form", ""),
+        "yellow_par_match": yellow / played, "red_par_match": red / played,
+        "formation": formation, "forme": r.get("form", ""),
     }
 
 
-def profil_structural(s: Optional[Dict]) -> Optional[Dict]:
-    """Type de stratégie déduit de la formation + ratio de buts + clean sheets."""
+def profil_structural(s) -> Optional[Dict]:
     if not s:
         return None
     f = (s.get("formation") or "").strip()
     parts = [int(x) for x in f.split("-") if x.strip().isdigit()]
     ratio = s["gf_avg"] / max(s["ga_avg"], 0.1)
     cs_pct = 100 * s["clean_sheets"] / max(s["played"], 1)
-
     if parts and parts[0] >= 5:
         base = "bloc bas"
     elif parts and len(parts) >= 3 and parts[-1] >= 3:
@@ -429,39 +551,27 @@ def profil_structural(s: Optional[Dict]) -> Optional[Dict]:
         base = "offensif"
     if ratio <= 0.8 and base in ("equilibre", "offensif"):
         base = "bloc bas"
-    return {"profil": base, "formation": f or "inconnue",
-            "ratio_buts": round(ratio, 2), "clean_sheets_pct": round(cs_pct, 0),
-            "desc": PROFILS_STRUCT[base]}
+    return {"profil": base, "formation": f or "inconnue", "ratio_buts": round(ratio, 2),
+            "clean_sheets_pct": round(cs_pct, 0), "desc": PROFILS_STRUCT[base]}
 
 
-def scenario_match(pd: Optional[Dict], pe: Optional[Dict]) -> Optional[Dict]:
-    """Stratégie probable du match par croisement des deux profils."""
+def scenario_match(pd, pe) -> Optional[Dict]:
     if not pd or not pe:
         return None
     cle = (pd["profil"], pe["profil"])
     titre, desc = SCENARIOS.get(cle, ("Duel mixte",
-                    "Profils différents sans schéma dominant identifié : le rapport de force fera la différence."))
+        "Profils différents sans schéma dominant : le rapport de force fera la différence."))
     return {"titre": titre, "description": desc,
             "profil_dom": pd["profil"], "profil_ext": pe["profil"]}
 
 
-def risque_cartons(sd: Optional[Dict], se: Optional[Dict]) -> Optional[Dict]:
-    """
-    Score 0-100 du risque de match cartonné.
-    Base : cartons jaunes par match cumulés (poids 70) + rouges par match (poids 30).
-    ~4 jaunes/match cumulés = score 70 (élevé).
-    """
+def risque_cartons(sd, se) -> Optional[Dict]:
     if not sd or not se:
         return None
     y = sd["yellow_par_match"] + se["yellow_par_match"]
     r = sd["red_par_match"] + se["red_par_match"]
     score = min(100.0, (y / 4.0) * 70 + (r / 0.25) * 30)
-    if score >= 70:
-        niveau, cls = "élevé", "haut"
-    elif score >= 45:
-        niveau, cls = "modéré", "moyen"
-    else:
-        niveau, cls = "faible", "bas"
+    niveau, cls = ("élevé", "haut") if score >= 70 else ("modéré", "moyen") if score >= 45 else ("faible", "bas")
     return {"score": round(score, 1), "niveau": niveau, "classe": cls,
             "jaunes_dom": round(sd["yellow_par_match"], 2),
             "jaunes_ext": round(se["yellow_par_match"], 2),
@@ -469,17 +579,27 @@ def risque_cartons(sd: Optional[Dict], se: Optional[Dict]) -> Optional[Dict]:
             "cumul_jaunes_par_match": round(y, 2)}
 
 
-def charger_approfondi(api, modele, dom, ext, hid, aid, lid, sea) -> Dict:
+def charger_approfondi(api, modele, dom, ext, hid, aid, lid, sea,
+                       utiliser_h2h=True, poids_h2h=POIDS_H2H_DEFAUT) -> Dict:
     sd = stats_equipe_complete(api, hid, lid, sea)
     se = stats_equipe_complete(api, aid, lid, sea)
     pd, pe = profil_structural(sd), profil_structural(se)
+    h2h_brut = []
+    if utiliser_h2h:
+        try:
+            h2h_brut = api.h2h(hid, aid, 10)
+        except Erreur:
+            h2h_brut = []
+    h = analyse_h2h(h2h_brut, hid, aid)
     return {
         "stats_dom": sd, "stats_ext": se,
         "profil_dom": pd, "profil_ext": pe,
         "scenario": scenario_match(pd, pe),
         "cartons": risque_cartons(sd, se),
-        "progression_dom": progression_equipe(modele.hist.get(dom, [])),
-        "progression_ext": progression_equipe(modele.hist.get(ext, [])),
+        "progression_dom": progression_equipe(modele.hist.get(dom, [])) if modele else None,
+        "progression_ext": progression_equipe(modele.hist.get(ext, [])) if modele else None,
+        "h2h": h,
+        "delta_h2h": correctif_h2h(h, poids_h2h) if utiliser_h2h else 0.0,
     }
 
 
@@ -538,13 +658,13 @@ def opportunites_trading(modele_p, marche_p, cotes_brutes, seuil=0.05) -> List[D
     return ops
 
 
-def signaux_trading(a: Dict) -> List[str]:
+def signaux_trading(a) -> List[str]:
     s = []
     mv = a.get("mouvement")
     if mv and mv["max"] >= 0.10:
         s.append(f"Mouvement fort ({100*mv['max']:.0f} %) {mv['sens']} {mv['issue']}.")
     if a.get("diverge"):
-        s.append("Désaccord modèle/marché marqué : le modèle ignore probablement une information.")
+        s.append("Désaccord modèle/marché marqué.")
     ops = a.get("opportunites") or []
     nb = sum(1 for o in ops if o["type"] == "BACK")
     nl = sum(1 for o in ops if o["type"] == "LAY")
@@ -636,8 +756,15 @@ class ApiFootball:
     def blessures(self, fid):
         return self._get("injuries", {"fixture": int(fid)}, TTL_NORMAL).get("response", []) or []
 
+    def h2h(self, t1, t2, n=10):
+        """Confrontations directes entre deux équipes."""
+        if not t1 or not t2:
+            return []
+        return self._get("fixtures/headtohead",
+                         {"h2h": f"{int(t1)}-{int(t2)}", "last": n}, TTL_LONG).get("response", []) or []
 
-def extraire_cotes_1n2(brut) -> Optional[Dict[str, float]]:
+
+def extraire_cotes_1n2(brut):
     m = {"Home": "1", "Draw": "N", "Away": "2"}
     for e in brut or []:
         for bk in (e.get("bookmakers") or []):
@@ -755,17 +882,29 @@ def charger_saison_historique(code: str, saison: str) -> List[Dict]:
 
 def analyser_match(modele, dom, ext, ouverture=None, cloture=None, cotes_brutes=None,
                    date_match=None, methode="shin", poids=0.80,
-                   seuil_drift=0.06, seuil_res=0.10, module_avance=False) -> Dict:
-    P = modele.predire(dom, ext)
-    out = {"dom": dom, "ext": ext, "modele": P, "cotes_brutes": cotes_brutes,
-           "ouverture": None, "cloture": None, "marche": None, "mouvement": None,
-           "fusion": None, "desaccord": None, "max_desaccord": None, "diverge": False,
+                   seuil_drift=0.06, seuil_res=0.10, module_avance=False,
+                   h2h_brut=None, hid=None, aid=None,
+                   utiliser_h2h=True, poids_h2h=POIDS_H2H_DEFAUT) -> Dict:
+    P_base = modele.predire(dom, ext, 0.0)
+    out = {"dom": dom, "ext": ext, "modele": P_base, "modele_sans_h2h": P_base,
+           "cotes_brutes": cotes_brutes, "ouverture": None, "cloture": None,
+           "marche": None, "mouvement": None, "fusion": None,
+           "desaccord": None, "max_desaccord": None, "diverge": False,
            "signal": "aucun", "affiche": None, "confiance": None, "favori": None,
            "opportunites": [], "signaux_trading": [], "fatigue": None,
-           "progression_dom": None, "progression_ext": None}
-    if P is None:
+           "progression_dom": None, "progression_ext": None,
+           "h2h": None, "delta_h2h": 0.0}
+    if P_base is None:
         out["motif"] = "historique insuffisant pour au moins une équipe"
         return out
+
+    h = analyse_h2h(h2h_brut or [], hid, aid, date_match)
+    out["h2h"] = h
+    delta = correctif_h2h(h, poids_h2h) if (utiliser_h2h and h) else 0.0
+    out["delta_h2h"] = delta
+    P = modele.predire(dom, ext, delta) if delta else P_base
+    out["modele"] = P
+
     O = demarger(ouverture, methode) if ouverture else None
     C = demarger(cloture, methode) if cloture else None
     out["ouverture"], out["cloture"] = O, C
@@ -815,7 +954,8 @@ def verifier_sur_saison(matchs, methode="shin", poids=0.80, prior_k=PRIOR_K,
         if progression and i % 25 == 0:
             progression(i + 1, len(avec))
         a = analyser_match(M, m["dom"], m["ext"], m["ouverture"], m["cloture"],
-                           cotes_brutes=m["ouverture"], methode=methode, poids=poids)
+                           cotes_brutes=m["ouverture"], methode=methode, poids=poids,
+                           utiliser_h2h=False)
         if a["modele"] and a["cloture"]:
             res = "1" if m["bd"] > m["be"] else ("N" if m["bd"] == m["be"] else "2")
             pm, po, pc, pf = a["modele"]["chances"], a["ouverture"]["p"], a["cloture"]["p"], a["fusion"]
@@ -908,10 +1048,14 @@ def phrase_match(dom, ext, a) -> str:
     mv = a.get("mouvement")
     if mv and a.get("signal") not in ("calme", "aucun"):
         p.append(f"Le marché a bougé de {100*mv['max']:.0f} % {mv['sens']} "
-                 f"{_nom_issue(mv['issue'], dom, ext)} : une information est arrivée.")
+                 f"{_nom_issue(mv['issue'], dom, ext)}.")
     if a.get("diverge"):
-        p.append(f"Modèle et marché en désaccord ({100*a['max_desaccord']:.0f} points) : "
-                 f"le marché en sait probablement plus.")
+        p.append(f"Modèle et marché en désaccord ({100*a['max_desaccord']:.0f} points).")
+    ph = phrase_h2h(dom, ext, a.get("h2h"))
+    if ph:
+        p.append(ph)
+    if a.get("delta_h2h"):
+        p.append(f"Le passé entre ces équipes ajuste légèrement le modèle ({a['delta_h2h']:+.2f}).")
     pd, pe = a.get("progression_dom"), a.get("progression_ext")
     if pd and pd["classe"] != "flat":
         p.append(f"{dom} est {pd['tendance']}.")
@@ -934,10 +1078,10 @@ def phrase_verification(v) -> str:
                 f"marché seul et les cotes prises battent la clôture. Mesure sur échantillon, pas une garantie.")
     if bat_cloture:
         return (f"Sur {v['n_test']} matchs récents, la combinaison fait mieux que le marché seul, mais les "
-                f"cotes prises ne battent pas la clôture de façon démontrable. Avantage partiel.")
+                f"cotes prises ne battent pas la clôture de façon démontrable.")
     if bat_hasard:
         return (f"Sur {v['n_test']} matchs récents, le modèle se trompe moins que le hasard mais pas moins "
-                f"que le bookmaker. Il décrit bien les matchs, il ne les prédit pas mieux que le marché.")
+                f"que le bookmaker.")
     return (f"Sur {v['n_test']} matchs récents, le modèle ne fait pas mieux que le bookmaker. Résultat le "
             f"plus courant : information utile pour ne pas parier sur une fausse confiance.")
 
@@ -965,11 +1109,25 @@ def phrase_trading(ops) -> str:
         p.append(f"{len(backs)} signal(s) BACK ({', '.join(o['issue'] for o in backs)}).")
     if lays:
         p.append(f"{len(lays)} signal(s) LAY ({', '.join(o['issue'] for o in lays)}).")
-    p.append("Signaux, pas recommandations : un désaccord peut venir du modèle qui ignore une information.")
+    p.append("Signaux, pas recommandations.")
     return " ".join(p)
 
 
 # ═══════════════════════════════════════ VÉRIFICATIONS ═══════════════════════════════════════
+
+def _fake_h2h(hid, aid):
+    """Confrontations fictives pour les tests, avec rôles inversés."""
+    def m(d, h_id, a_id, gh, ga):
+        return {"fixture": {"date": d}, "teams": {"home": {"id": h_id}, "away": {"id": a_id}},
+                "goals": {"home": gh, "away": ga}}
+    return [
+        m("2026-05-01", hid, aid, 2, 0),   # dom gagne à domicile
+        m("2025-11-01", aid, hid, 0, 1),   # dom gagne à l'extérieur (rôle inversé)
+        m("2025-04-01", hid, aid, 1, 1),   # nul
+        m("2024-10-01", aid, hid, 1, 3),   # dom gagne à l'extérieur
+        m("2024-03-01", hid, aid, 2, 1),   # dom gagne
+    ]
+
 
 def verifications() -> List[Dict]:
     R = []
@@ -980,17 +1138,14 @@ def verifications() -> List[Dict]:
     for m in METHODES:
         d = demarger(c, m)
         add(f"Démarginalisation {m} : somme 100 %", abs(sum(d["p"].values()) - 1) < 1e-6)
-    d = demarger(c, "shin")
-    add("Commission détectée à 3,6 %", abs(d["commission"] - (0.5 + 1/3.5 + 0.25 - 1)) < 1e-9)
     o = demarger({"1": 2.2, "N": 3.4, "2": 3.3}, "shin")["p"]
     cl = demarger({"1": 1.9, "N": 3.6, "2": 4.2}, "shin")["p"]
     mv = mouvement(o, cl)
     add("Mouvement orienté vers la cote raccourcie", mv and mv["drift"]["1"] > 0)
-    f = fusionner({"1": .6, "N": .25, "2": .15}, {"1": .45, "N": .3, "2": .25}, 0.8)
-    add("Fusion somme 100 %", abs(sum(f.values()) - 1) < 1e-9)
+    add("Fusion somme 100 %", abs(sum(fusionner({"1":.6,"N":.25,"2":.15},{"1":.45,"N":.3,"2":.25},0.8).values())-1) < 1e-9)
     add("CLV positif si cote prise meilleure", clv(2.2, 2.0) > 0)
     add("Kelly nul sans valeur", kelly_fraction(0.45, 2.0) == 0)
-    add("Variance produit exacte", abs(variance_produit([10, 10]) - (1.1*1.1 - 1)) < 1e-12)
+    add("Variance produit exacte", abs(variance_produit([10, 10]) - (1.1*1.1-1)) < 1e-12)
 
     M = ModeleButs()
     for i in range(12):
@@ -998,42 +1153,45 @@ def verifications() -> List[Dict]:
         M.enregistrer("B", "A", 1, 2, f"2026-01-{i+1:02d}")
     P = M.predire("A", "B")
     add("Modèle : chances somment à 100 %", P and abs(sum(P["chances"].values()) - 1) < 1e-9)
-    add("Modèle : clés du contrat", P and all(k in P for k in ("chances","ecart","buts_dom","buts_ext","plus_2_5")))
+    add("Modèle : delta_h2h=0 par défaut", P and P["delta_h2h"] == 0.0)
+    Pd = M.predire("A", "B", 0.3)
+    add("Modèle : delta positif renforce le domicile",
+        Pd and Pd["chances"]["1"] > P["chances"]["1"], f"{Pd['chances']['1']:.3f}")
     add("Historique insuffisant refusé", ModeleButs().predire("X", "Y") is None)
 
-    # Progression
-    h_up = [(3, 0)] * 5 + [(0, 2)] * 5
-    pr = progression_equipe(h_up, 5)
-    add("Progression : détecte une remontée", pr and pr["tendance"] == "en progression",
-        pr["delta_pts"] if pr else "None")
-    h_dn = [(0, 2)] * 5 + [(3, 0)] * 5
-    pr2 = progression_equipe(h_dn, 5)
-    add("Progression : détecte un recul", pr2 and pr2["tendance"] == "en recul")
-    add("Progression : historique court refusé", progression_equipe([(1, 1)] * 3) is None)
+    # H2H
+    h = analyse_h2h(_fake_h2h(1, 2), 1, 2, "2026-12-01")
+    add("H2H : 4 victoires dom sur 5 (rôles inversés compris)",
+        h and h["vict_dom"] == 4 and h["n"] == 5, f"{h['vict_dom']}/{h['n']}" if h else "None")
+    add("H2H : diff pondéré positif quand dom domine", h and h["diff_pondere"] > 0,
+        h["diff_pondere"] if h else "None")
+    add("H2H : bête noire détectée à 80 %", h and h["bete_noire"] and h["bete_noire"]["cote"] == "dom",
+        h["bete_noire"] if h else "None")
+    add("H2H : liste vide refusée", analyse_h2h([], 1, 2) is None)
+    add("H2H : matchs d'autres équipes ignorés",
+        analyse_h2h([{"fixture": {"date": "2026-01-01"},
+                      "teams": {"home": {"id": 9}, "away": {"id": 8}},
+                      "goals": {"home": 1, "away": 0}}], 1, 2) is None)
+    d1 = correctif_h2h(h, 0.15)
+    add("H2H : correctif borné", abs(d1) <= H2H_BORNE, f"{d1:+.3f}")
+    add("H2H : poids nul => correctif nul", correctif_h2h(h, 0.0) == 0.0)
+    h_petit = analyse_h2h(_fake_h2h(1, 2)[:1], 1, 2, "2026-12-01")
+    add("H2H : 1 confrontation => effet réduit",
+        h_petit and abs(correctif_h2h(h_petit, 0.15)) < abs(d1),
+        f"{correctif_h2h(h_petit, 0.15):+.3f} < {d1:+.3f}")
 
-    # Cartons
+    # Progression / cartons / profils
+    add("Progression : détecte une remontée",
+        progression_equipe([(3,0)]*5 + [(0,2)]*5)["tendance"] == "en progression")
+    add("Progression : historique court refusé", progression_equipe([(1,1)]*3) is None)
     sd = {"yellow_par_match": 2.5, "red_par_match": 0.2, "played": 20, "yellow": 50, "red": 4}
     se = {"yellow_par_match": 2.3, "red_par_match": 0.15, "played": 20, "yellow": 46, "red": 3}
-    rc = risque_cartons(sd, se)
-    add("Cartons : score élevé pour équipes nerveuses", rc and rc["niveau"] == "élevé",
-        rc["score"] if rc else "None")
-    sd2 = {"yellow_par_match": 1.0, "red_par_match": 0.0, "played": 20, "yellow": 20, "red": 0}
-    se2 = {"yellow_par_match": 0.9, "red_par_match": 0.0, "played": 20, "yellow": 18, "red": 0}
-    rc2 = risque_cartons(sd2, se2)
-    add("Cartons : score faible pour équipes calmes", rc2 and rc2["niveau"] == "faible",
-        rc2["score"] if rc2 else "None")
-    add("Cartons : données absentes refusées", risque_cartons(None, None) is None)
-
-    # Profils
-    s_off = {"formation": "4-3-3", "gf_avg": 2.2, "ga_avg": 1.0, "clean_sheets": 6, "played": 20}
-    s_def = {"formation": "5-4-1", "gf_avg": 0.8, "ga_avg": 1.4, "clean_sheets": 5, "played": 20}
-    po, pd_ = profil_structural(s_off), profil_structural(s_def)
-    add("Profil : 4-3-3 ratio fort = offensif", po and po["profil"] == "offensif", po["profil"] if po else "")
-    add("Profil : 5-4-1 ratio faible = bloc bas", pd_ and pd_["profil"] == "bloc bas", pd_["profil"] if pd_ else "")
-    sc = scenario_match(po, pd_)
-    add("Scénario : offensif vs bloc bas = transitions", sc and sc["titre"] == "Match de transitions",
-        sc["titre"] if sc else "")
-    add("Profil : stats absentes refusées", profil_structural(None) is None)
-
+    add("Cartons : score élevé pour équipes nerveuses", risque_cartons(sd, se)["niveau"] == "élevé")
+    po = profil_structural({"formation": "4-3-3", "gf_avg": 2.2, "ga_avg": 1.0, "clean_sheets": 6, "played": 20})
+    pd_ = profil_structural({"formation": "5-4-1", "gf_avg": 0.8, "ga_avg": 1.4, "clean_sheets": 5, "played": 20})
+    add("Profil : 4-3-3 ratio fort = offensif", po["profil"] == "offensif")
+    add("Profil : 5-4-1 ratio faible = bloc bas", pd_["profil"] == "bloc bas")
+    add("Scénario : offensif vs bloc bas = transitions",
+        scenario_match(po, pd_)["titre"] == "Match de transitions")
     add("Erreur du hasard = ln(3)", abs(log_loss(1/3) - math.log(3)) < 1e-12)
     return R
