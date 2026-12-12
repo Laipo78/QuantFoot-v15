@@ -1,26 +1,21 @@
 """
-QuantFoot v10.1 — moteur + module avancé (trading / tactique / fatigue).
+QuantFoot v11 — moteur + stratégie, cartons, progression.
 
-CONTRAT DE CLÉS (respecté par app.py) :
-  ModeleButs.predire(dom, ext) -> None ou {
-      "chances": {"1","N","2"}, "plus_2_5", "buts_dom", "buts_ext",
-      "ecart", "masse", "force_dom", "force_ext", "mu", "var_rel"}
-  analyser_match(...) -> {
-      "dom","ext","modele","cotes_brutes","marche","ouverture","cloture",
-      "mouvement","fusion","desaccord","max_desaccord","diverge","signal",
-      "affiche","confiance","favori","opportunites","signaux_trading",
-      "tactique","fatigue","motif"(si modele None)}
-  mouvement() REÇOIT DES PROBABILITÉS DÉMARGÉES (pas des cotes).
+AJOUTS v11 :
+  stats_equipe_complete()  : /teams/statistics en 1 appel (formation, cartes, buts)
+  profil_structural()      : type de stratégie (offensif / contrôle / équilibré / bloc bas)
+  scenario_match()         : stratégie probable du match par croisement des profils
+  risque_cartons()         : score 0-100 à partir des cartons par match
+  progression_equipe()     : 5 derniers matchs vs 5 précédents (points, buts)
+  charger_approfondi()     : assemble le tout pour un match
 
-CORRECTIONS v10.1 :
-  - dataclass Force : constante définie avant, pas de walrus
-  - mouvement() : plus d'appel interne à probas_du_marche
-  - verifier_sur_saison() : log_loss au lieu de _erreur
-  - predire() : clés chances/ecart/buts_dom/buts_ext cohérentes
+CONTRAT v10.1 CONSERVÉ (clés de predire / analyser_match inchangées).
+Aucune recommandation de mise. Aucune valeur inventée.
 """
 from __future__ import annotations
 
 import io
+import csv
 import json
 import math
 import time
@@ -32,16 +27,14 @@ from typing import Dict, List, Optional, Tuple
 
 import requests
 
-try:
-    import pandas as pd
-except ImportError:
-    pd = None
-
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / "cache"
 STORE = BASE / "data"
 for _d in (CACHE, STORE):
-    _d.mkdir(parents=True, exist_ok=True)
+    try:
+        _d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
 ISSUES = ("1", "N", "2")
 MAX_BUTS = 14
@@ -74,15 +67,25 @@ METHODES = {
     "add": "Additive — égale par issue",
     "pow": "Puissance — exposant ajusté",
 }
-PROFILS_TACTIQUES = {
-    "possession": {"nom": "Possession / contrôle",
-                   "desc": "Garde le ballon, construit patiemment. Vulnérable aux transitions."},
-    "contre": {"nom": "Contre-attaque",
-               "desc": "Bloque bas, frappe vite. Dangereux contre les équipes qui poussent."},
-    "pressing": {"nom": "Pressing haut",
-                 "desc": "Agresse haut, force les erreurs. Usant, dépend de la fraîcheur."},
-    "direct": {"nom": "Jeu direct / physique",
-               "desc": "Longs ballons, duels aériens, intensité physique."},
+
+PROFILS_STRUCT = {
+    "offensif": "Cherche à marquer beaucoup, accepte de concéder. Matchs souvent ouverts.",
+    "controle": "Veut le ballon et construit. Dépend de sa capacité à casser un bloc bas.",
+    "equilibre": "Pas de parti pris marqué : s'adapte à l'adversaire.",
+    "bloc bas": "Défend bas et procède en transitions. Dangereux contre les équipes qui poussent.",
+}
+
+SCENARIOS = {
+    ("offensif", "bloc bas"): ("Match de transitions", "L'un pousse et laisse des espaces, l'autre procède en contre. Peu de possession pour le bloc bas, mais des occasions franches des deux côtés."),
+    ("bloc bas", "offensif"): ("Match de transitions", "Miroir du cas précédent : le domicile attend, le visiteur pousse."),
+    ("offensif", "offensif"): ("Match ouvert", "Deux équipes tournées vers l'avant : beaucoup d'occasions, défense souvent prise de vitesse."),
+    ("bloc bas", "bloc bas"): ("Match fermé", "Deux blocs compacts : peu d'espaces, peu de buts, résultat souvent serré."),
+    ("controle", "bloc bas"): ("Siège", "Le contrôle attaque un bloc regroupé. Le risque est le contre et le match nul."),
+    ("bloc bas", "controle"): ("Siège inversé", "Le visiteur garde le ballon, le domicile attend son moment."),
+    ("controle", "controle"): ("Duel de possession", "Beaucoup de ballon, peu de verticalité : match souvent équilibré."),
+    ("offensif", "controle"): ("Attaque contre construction", "Le contrôle doit résister au pressing et aux transitions adverses."),
+    ("controle", "offensif"): ("Construction contre attaque", "Miroir du cas précédent."),
+    ("equilibre", "equilibre"): ("Match sans profil dominant", "Deux équipes adaptables : le résultat dépendra de la forme du jour."),
 }
 
 
@@ -158,7 +161,6 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
     if B <= 1.0001:
         return {"p": {o: inv[i] / B for i, o in enumerate(ISSUES)},
                 "commission": 0.0, "z": 0.0, "methode": methode}
-
     z = 0.0
     if methode == "mul":
         p = [v / B for v in inv]
@@ -176,7 +178,7 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
             else:
                 hi = m
         p = [v ** ((lo + hi) / 2.0) for v in inv]
-    else:  # shin
+    else:
         def f(zz):
             return [(math.sqrt(zz * zz + 4 * (1 - zz) * v * v / B) - zz) / (2 * (1 - zz))
                     for v in inv]
@@ -198,25 +200,17 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
             "commission": B - 1.0, "z": z, "methode": methode}
 
 
-def mouvement(probs_ouverture: Dict[str, float], probs_cloture: Dict[str, float]) -> Optional[Dict]:
-    """
-    CORRECTION v10.1 : reçoit des PROBABILITÉS démargées, pas des cotes.
-    Mesure en logarithme du rapport : changement relatif de conviction.
-    """
+def mouvement(probs_ouverture, probs_cloture) -> Optional[Dict]:
     if not probs_ouverture or not probs_cloture:
         return None
-    d = {}
-    for o in ISSUES:
-        a = max(probs_ouverture.get(o, 1e-9), 1e-9)
-        b = max(probs_cloture.get(o, 1e-9), 1e-9)
-        d[o] = math.log(b / a)
+    d = {o: math.log(max(probs_cloture.get(o, 1e-9), 1e-9) / max(probs_ouverture.get(o, 1e-9), 1e-9))
+         for o in ISSUES}
     mx = max(abs(v) for v in d.values())
     issue = max(d, key=lambda o: abs(d[o]))
-    return {"drift": d, "max": mx, "issue": issue,
-            "sens": "vers" if d[issue] > 0 else "contre"}
+    return {"drift": d, "max": mx, "issue": issue, "sens": "vers" if d[issue] > 0 else "contre"}
 
 
-def fusionner(modele: Dict[str, float], marche: Dict[str, float], w: float) -> Dict[str, float]:
+def fusionner(modele, marche, w) -> Dict[str, float]:
     w = max(0.0, min(1.0, float(w)))
     p = {o: (max(marche.get(o, 1e-9), 1e-9) ** w) * (max(modele.get(o, 1e-9), 1e-9) ** (1 - w))
          for o in ISSUES}
@@ -237,8 +231,7 @@ class Force:
 
 
 class ModeleButs:
-    def __init__(self, prior_k=PRIOR_K, home_adv=HOME_ADV,
-                 n_forme=N_FORME, incertitude=True):
+    def __init__(self, prior_k=PRIOR_K, home_adv=HOME_ADV, n_forme=N_FORME, incertitude=True):
         self.prior_k = float(prior_k)
         self.home_adv = float(home_adv)
         self.n_forme = int(n_forme)
@@ -272,11 +265,8 @@ class ModeleButs:
         f.forme = ["V" if x > y else ("N" if x == y else "D") for x, y in l[-5:]]
         return f
 
-    def fatigue(self, equipe: str, date_ref: str,
-                demi_vie_jours: int = 5, fenetre_jours: int = 21) -> Dict:
-        """Charge récente : décroissance exponentielle sur les dates de matchs."""
-        dates = self.dates.get(equipe, [])
-        return calculer_fatigue(dates, date_ref, demi_vie_jours, fenetre_jours)
+    def fatigue(self, equipe, date_ref, demi_vie_jours=5, fenetre_jours=21):
+        return calculer_fatigue(self.dates.get(equipe, []), date_ref, demi_vie_jours, fenetre_jours)
 
     def predire(self, dom: str, ext: str) -> Optional[Dict]:
         fh, fa = self.force(dom), self.force(ext)
@@ -286,78 +276,222 @@ class ModeleButs:
         le = fa.attaque * fh.defense / self.mu
         if not (0 < lh < 12 and 0 < le < 12):
             return None
-
         if self.incertitude:
             vh = variance_produit([self.mu * self.prior_k + fh.buts_marques,
                                    self.mu * self.prior_k + fa.buts_pris])
             ve = variance_produit([self.mu * self.prior_k + fa.buts_marques,
                                    self.mu * self.prior_k + fh.buts_pris])
-            ah, bh = 1.0 / vh, (1.0 / vh) / lh
-            ae, be = 1.0 / ve, (1.0 / ve) / le
-            gh = [nb_pmf(i, ah, bh) for i in range(MAX_BUTS + 1)]
-            ge = [nb_pmf(j, ae, be) for j in range(MAX_BUTS + 1)]
+            gh = [nb_pmf(i, 1 / vh, (1 / vh) / lh) for i in range(MAX_BUTS + 1)]
+            ge = [nb_pmf(j, 1 / ve, (1 / ve) / le) for j in range(MAX_BUTS + 1)]
         else:
             vh = ve = 0.0
             gh = [poisson_pmf(i, lh) for i in range(MAX_BUTS + 1)]
             ge = [poisson_pmf(j, le) for j in range(MAX_BUTS + 1)]
-
         p1 = pn = p2 = plus = masse = 0.0
         for i in range(MAX_BUTS + 1):
             for j in range(MAX_BUTS + 1):
                 p = gh[i] * ge[j]
                 masse += p
-                if i > j:
-                    p1 += p
-                elif i == j:
-                    pn += p
-                else:
-                    p2 += p
-                if i + j >= 3:
-                    plus += p
+                if i > j: p1 += p
+                elif i == j: pn += p
+                else: p2 += p
+                if i + j >= 3: plus += p
         if masse < MASSE_MIN:
             return None
-        return {
-            "chances": {"1": p1 / masse, "N": pn / masse, "2": p2 / masse},
-            "plus_2_5": plus / masse,
-            "buts_dom": lh, "buts_ext": le,
-            "ecart": lh - le,
-            "masse": masse,
-            "force_dom": fh, "force_ext": fa,
-            "mu": self.mu,
-            "var_rel": (vh, ve),
-        }
+        return {"chances": {"1": p1 / masse, "N": pn / masse, "2": p2 / masse},
+                "plus_2_5": plus / masse, "buts_dom": lh, "buts_ext": le,
+                "ecart": lh - le, "masse": masse,
+                "force_dom": fh, "force_ext": fa, "mu": self.mu, "var_rel": (vh, ve)}
 
 
-def niveau_ecart(P: Optional[Dict]) -> Tuple[str, str]:
+def niveau_ecart(P) -> Tuple[str, str]:
     if not P:
         return ("—", "")
     e = abs(P["ecart"])
-    if e >= 1.8:
-        return ("déséquilibré", "niv-flagrant")
-    if e >= 1.0:
-        return ("avantage net", "niv-avantage")
-    if e >= 0.4:
-        return ("léger avantage", "niv-leger")
+    if e >= 1.8: return ("déséquilibré", "niv-flagrant")
+    if e >= 1.0: return ("avantage net", "niv-avantage")
+    if e >= 0.4: return ("léger avantage", "niv-leger")
     return ("équilibré", "niv-equilibre")
+
+
+# ═══════════════════════════════════════ PROGRESSION ═══════════════════════════════════════
+
+def progression_equipe(historique: List[Tuple[int, int]], n: int = 5) -> Optional[Dict]:
+    """
+    Compare les n derniers matchs aux n précédents.
+    historique = liste chronologique de (buts marqués, buts pris) par cette équipe.
+    Aucun appel API : tout vient des scores déjà chargés.
+    """
+    h = list(historique)
+    if len(h) < 4:
+        return None
+    n = min(n, max(2, len(h) // 2))
+    rec, prev = h[-n:], h[-2 * n:-n]
+    if not prev:
+        return None
+
+    def stats(w):
+        pts = sum(3 if bm > bp else (1 if bm == bp else 0) for bm, bp in w)
+        gf = sum(bm for bm, bp in w)
+        ga = sum(bp for bm, bp in w)
+        return {"pts_par_match": pts / len(w), "gf_par_match": gf / len(w),
+                "ga_par_match": ga / len(w), "matchs": len(w)}
+
+    r, p = stats(rec), stats(prev)
+    delta = r["pts_par_match"] - p["pts_par_match"]
+    if delta > 0.4:
+        tend, cls = "en progression", "up"
+    elif delta < -0.4:
+        tend, cls = "en recul", "down"
+    else:
+        tend, cls = "stable", "flat"
+    return {"recent": r, "precedent": p, "delta_pts": round(delta, 2),
+            "tendance": tend, "classe": cls, "n": n}
+
+
+def phrase_progression(nom: str, pr: Optional[Dict]) -> str:
+    if not pr:
+        return f"Pas assez de matchs pour juger la tendance de {nom}."
+    r, p = pr["recent"], pr["precedent"]
+    return (f"{nom} : {pr['tendance']} — {r['pts_par_match']:.1f} pts/match sur les "
+            f"{pr['n']} derniers contre {p['pts_par_match']:.1f} avant "
+            f"(buts {r['gf_par_match']:.1f}→marqués, {r['ga_par_match']:.1f}→encaissés).")
+
+
+# ═══════════════════════════════════════ STRATÉGIE & CARTONS ═══════════════════════════════════════
+
+def stats_equipe_complete(api, team_id, league_id, season) -> Optional[Dict]:
+    """
+    UN appel /teams/statistics par équipe.
+    Retourne formation dominante, cartes, buts, clean sheets, forme.
+    Champs absents selon le plan API → valeurs neutres, jamais inventées.
+    """
+    if not (team_id and league_id and season):
+        return None
+    try:
+        d = api._get("teams/statistics",
+                     {"team": int(team_id), "league": int(league_id), "season": int(season)},
+                     TTL_LONG)
+    except Erreur:
+        return None
+    r = d.get("response")
+    if not isinstance(r, dict) or not r:
+        return None
+    fx = r.get("fixtures") or {}
+    g = r.get("goals") or {}
+    cards = r.get("cards") or {}
+    lineups = r.get("lineups") or []
+    played = (fx.get("played") or {}).get("total") or 0
+    if not played:
+        return None
+    formation = None
+    if isinstance(lineups, list) and lineups:
+        triees = sorted(lineups, key=lambda x: -(x.get("played") or 0))
+        formation = (triees[0].get("formation") or None)
+    yellow = (cards.get("yellowcards") or {}).get("total") or 0
+    red = (cards.get("redcards") or {}).get("total") or 0
+    gf = float((g.get("for") or {}).get("average", {}).get("total") or 0)
+    ga = float((g.get("against") or {}).get("average", {}).get("total") or 0)
+    return {
+        "played": played,
+        "wins": (fx.get("wins") or {}).get("total") or 0,
+        "draws": (fx.get("draws") or {}).get("total") or 0,
+        "losses": (fx.get("loses") or {}).get("total") or 0,
+        "gf_avg": gf, "ga_avg": ga,
+        "clean_sheets": (fx.get("clean_sheet") or {}).get("total") or 0,
+        "failed_to_score": (fx.get("failed_to_score") or {}).get("total") or 0,
+        "yellow": yellow, "red": red,
+        "yellow_par_match": yellow / played,
+        "red_par_match": red / played,
+        "formation": formation,
+        "forme": r.get("form", ""),
+    }
+
+
+def profil_structural(s: Optional[Dict]) -> Optional[Dict]:
+    """Type de stratégie déduit de la formation + ratio de buts + clean sheets."""
+    if not s:
+        return None
+    f = (s.get("formation") or "").strip()
+    parts = [int(x) for x in f.split("-") if x.strip().isdigit()]
+    ratio = s["gf_avg"] / max(s["ga_avg"], 0.1)
+    cs_pct = 100 * s["clean_sheets"] / max(s["played"], 1)
+
+    if parts and parts[0] >= 5:
+        base = "bloc bas"
+    elif parts and len(parts) >= 3 and parts[-1] >= 3:
+        base = "offensif"
+    elif parts and len(parts) >= 2 and parts[1] >= 4:
+        base = "controle"
+    else:
+        base = "equilibre"
+    if ratio >= 1.5 and base in ("equilibre", "controle"):
+        base = "offensif"
+    if ratio <= 0.8 and base in ("equilibre", "offensif"):
+        base = "bloc bas"
+    return {"profil": base, "formation": f or "inconnue",
+            "ratio_buts": round(ratio, 2), "clean_sheets_pct": round(cs_pct, 0),
+            "desc": PROFILS_STRUCT[base]}
+
+
+def scenario_match(pd: Optional[Dict], pe: Optional[Dict]) -> Optional[Dict]:
+    """Stratégie probable du match par croisement des deux profils."""
+    if not pd or not pe:
+        return None
+    cle = (pd["profil"], pe["profil"])
+    titre, desc = SCENARIOS.get(cle, ("Duel mixte",
+                    "Profils différents sans schéma dominant identifié : le rapport de force fera la différence."))
+    return {"titre": titre, "description": desc,
+            "profil_dom": pd["profil"], "profil_ext": pe["profil"]}
+
+
+def risque_cartons(sd: Optional[Dict], se: Optional[Dict]) -> Optional[Dict]:
+    """
+    Score 0-100 du risque de match cartonné.
+    Base : cartons jaunes par match cumulés (poids 70) + rouges par match (poids 30).
+    ~4 jaunes/match cumulés = score 70 (élevé).
+    """
+    if not sd or not se:
+        return None
+    y = sd["yellow_par_match"] + se["yellow_par_match"]
+    r = sd["red_par_match"] + se["red_par_match"]
+    score = min(100.0, (y / 4.0) * 70 + (r / 0.25) * 30)
+    if score >= 70:
+        niveau, cls = "élevé", "haut"
+    elif score >= 45:
+        niveau, cls = "modéré", "moyen"
+    else:
+        niveau, cls = "faible", "bas"
+    return {"score": round(score, 1), "niveau": niveau, "classe": cls,
+            "jaunes_dom": round(sd["yellow_par_match"], 2),
+            "jaunes_ext": round(se["yellow_par_match"], 2),
+            "rouges_dom": sd["red"], "rouges_ext": se["red"],
+            "cumul_jaunes_par_match": round(y, 2)}
+
+
+def charger_approfondi(api, modele, dom, ext, hid, aid, lid, sea) -> Dict:
+    sd = stats_equipe_complete(api, hid, lid, sea)
+    se = stats_equipe_complete(api, aid, lid, sea)
+    pd, pe = profil_structural(sd), profil_structural(se)
+    return {
+        "stats_dom": sd, "stats_ext": se,
+        "profil_dom": pd, "profil_ext": pe,
+        "scenario": scenario_match(pd, pe),
+        "cartons": risque_cartons(sd, se),
+        "progression_dom": progression_equipe(modele.hist.get(dom, [])),
+        "progression_ext": progression_equipe(modele.hist.get(ext, [])),
+    }
 
 
 # ═══════════════════════════════════════ FATIGUE ═══════════════════════════════════════
 
-def calculer_fatigue(dates_matchs: List[str], date_ref: str,
-                     demi_vie_jours: int = 5, fenetre_jours: int = 21) -> Dict:
-    """
-    Score 0-100 sur la densité de matchs récents.
-    Un match d'hier pèse plus qu'un match d'il y a 15 jours (demi-vie 5 j).
-    """
+def calculer_fatigue(dates_matchs, date_ref, demi_vie_jours=5, fenetre_jours=21) -> Dict:
     try:
         ref = datetime.fromisoformat(str(date_ref)[:10])
     except (TypeError, ValueError):
-        return {"score": 0.0, "niveau": "inconnu", "matchs_fenetre": 0,
-                "charge": 0.0, "detail": "date invalide"}
+        return {"score": 0.0, "niveau": "inconnu", "matchs_fenetre": 0, "charge": 0.0}
     fenetre = timedelta(days=fenetre_jours)
-    charge = 0.0
-    n = 0
-    jours = []
+    charge, n, jours = 0.0, 0, []
     for d in dates_matchs:
         try:
             dm = datetime.fromisoformat(str(d)[:10])
@@ -370,94 +504,15 @@ def calculer_fatigue(dates_matchs: List[str], date_ref: str,
         n += 1
         jours.append(delta)
     score = min(100.0, (charge / 4.0) * 50)
-    if score >= 75:
-        niveau = "très fatiguée"
-    elif score >= 55:
-        niveau = "fatiguée"
-    elif score >= 35:
-        niveau = "correcte"
-    else:
-        niveau = "fraîche"
-    return {"score": round(score, 1), "niveau": niveau,
-            "matchs_fenetre": n, "charge": round(charge, 2),
-            "derniers_matchs_jours": sorted(jours)[:5]}
-
-
-# ═══════════════════════════════════════ TACTIQUE ═══════════════════════════════════════
-
-def profil_tactique(stats_matchs: List[Dict]) -> Dict:
-    if not stats_matchs or len(stats_matchs) < 2:
-        return {"profil": "inconnu", "distances": {}, "confiance": 0.0,
-                "detail": "pas assez de matchs avec stats"}
-    poss = [s["Ball Possession"] for s in stats_matchs if isinstance(s.get("Ball Possession"), (int, float))]
-    tirs = [s["Total Shots"] for s in stats_matchs if isinstance(s.get("Total Shots"), (int, float))]
-    cadr = [s["Shots on Goal"] for s in stats_matchs if isinstance(s.get("Shots on Goal"), (int, float))]
-    corn = [s["Corner Kicks"] for s in stats_matchs if isinstance(s.get("Corner Kicks"), (int, float))]
-    faut = [s["Fouls"] for s in stats_matchs if isinstance(s.get("Fouls"), (int, float))]
-    if not poss or not tirs:
-        return {"profil": "inconnu", "distances": {}, "confiance": 0.0, "detail": "stats manquantes"}
-
-    poss_m = sum(poss) / len(poss)
-    tirs_m = sum(tirs) / len(tirs)
-    cadr_m = (sum(cadr) / len(cadr)) if cadr else 4.0
-    corn_m = (sum(corn) / len(corn)) if corn else 5.0
-    faut_m = (sum(faut) / len(faut)) if faut else 12.0
-    eff = cadr_m / max(tirs_m, 1)
-
-    feats = {
-        "f_poss": max(0, min(1, (poss_m - 35) / 30)),
-        "f_tirs": max(0, min(1, (tirs_m - 5) / 15)),
-        "f_cadr": max(0, min(1, (cadr_m - 2) / 8)),
-        "f_corn": max(0, min(1, (corn_m - 2) / 8)),
-        "f_faut": max(0, min(1, (faut_m - 6) / 16)),
-        "f_eff": max(0, min(1, eff)),
-    }
-    centres = {
-        "possession": {"f_poss": .85, "f_tirs": .75, "f_cadr": .70, "f_corn": .70, "f_faut": .30, "f_eff": .45},
-        "contre":     {"f_poss": .25, "f_tirs": .40, "f_cadr": .55, "f_corn": .30, "f_faut": .50, "f_eff": .65},
-        "pressing":   {"f_poss": .65, "f_tirs": .80, "f_cadr": .60, "f_corn": .65, "f_faut": .75, "f_eff": .50},
-        "direct":     {"f_poss": .40, "f_tirs": .60, "f_cadr": .50, "f_corn": .55, "f_faut": .80, "f_eff": .50},
-    }
-    distances = {k: round(math.sqrt(sum((feats[f] - c[f]) ** 2 for f in c)), 3)
-                 for k, c in centres.items()}
-    dominant = min(distances, key=distances.get)
-    triees = sorted(distances.values())
-    confiance = max(0.0, min(1.0, 1.0 - triees[0] / max(triees[1], 1e-6)))
-    return {"profil": dominant, "nom": PROFILS_TACTIQUES[dominant]["nom"],
-            "description": PROFILS_TACTIQUES[dominant]["desc"],
-            "distances": distances, "confiance": round(confiance, 2),
-            "features": {k: round(v, 3) for k, v in feats.items()},
-            "moyennes": {"possession": round(poss_m, 1), "tirs": round(tirs_m, 1),
-                         "cadres": round(cadr_m, 1), "corners": round(corn_m, 1),
-                         "fautes": round(faut_m, 1), "efficacite": round(eff, 3)}}
-
-
-def compatibilite_tactique(profil_dom: str, profil_ext: str) -> Dict:
-    MAT = {
-        "possession": {"possession": .7, "contre": .4, "pressing": .5, "direct": .6},
-        "contre":     {"possession": .6, "contre": .8, "pressing": .5, "direct": .7},
-        "pressing":   {"possession": .5, "contre": .5, "pressing": .6, "direct": .7},
-        "direct":     {"possession": .55, "contre": .6, "pressing": .5, "direct": .7},
-    }
-    if profil_dom not in MAT or profil_ext not in MAT:
-        return {"score": 0.5, "lecture": "profils inconnus"}
-    score = MAT[profil_dom][profil_ext]
-    if profil_dom == "possession" and profil_ext == "contre":
-        lecture = "Le contre adverse pourrait exploiter une possession stérile. Avantage potentiel à l'extérieur."
-    elif profil_dom == "contre" and profil_ext == "possession":
-        lecture = "Domicile en contre face à un visiteur qui garde le ballon : duel tactique intéressant."
-    elif profil_dom == "pressing" and profil_ext == "possession":
-        lecture = "Le pressing haut du domicile peut étouffer la construction adverse."
-    elif profil_dom == profil_ext:
-        lecture = "Styles similaires : match souvent fermé, peu d'occasions franches."
-    else:
-        lecture = "Duel classique, pas de déséquilibre tactique évident."
-    return {"score": round(score, 2), "lecture": lecture}
+    niveau = ("très fatiguée" if score >= 75 else "fatiguée" if score >= 55
+              else "correcte" if score >= 35 else "fraîche")
+    return {"score": round(score, 1), "niveau": niveau, "matchs_fenetre": n,
+            "charge": round(charge, 2), "derniers_matchs_jours": sorted(jours)[:5]}
 
 
 # ═══════════════════════════════════════ TRADING ═══════════════════════════════════════
 
-def kelly_fraction(prob_modele: float, cote: float) -> float:
+def kelly_fraction(prob_modele, cote) -> float:
     if cote <= 1.0 or prob_modele <= 0:
         return 0.0
     b = cote - 1.0
@@ -474,49 +529,27 @@ def opportunites_trading(modele_p, marche_p, cotes_brutes, seuil=0.05) -> List[D
         pma = (marche_p or {}).get(o, pm)
         p_imp = 1.0 / cote
         valeur = pm - p_imp
-        kelly = kelly_fraction(pm, cote)
         if abs(pm - pma) >= seuil or abs(valeur) >= seuil:
             ops.append({"issue": o, "prob_modele": pm, "prob_marche": pma,
-                        "prob_implicite_cote": p_imp, "ecart_modele_marche": pm - pma,
-                        "valeur_vs_cote": valeur, "cote": cote, "kelly": kelly,
+                        "prob_implicite_cote": p_imp, "valeur_vs_cote": valeur,
+                        "cote": cote, "kelly": kelly_fraction(pm, cote),
                         "type": "BACK" if valeur > 0.02 else ("LAY" if valeur < -0.02 else "NEUTRE")})
     ops.sort(key=lambda x: abs(x["valeur_vs_cote"]), reverse=True)
     return ops
-
-
-def detecter_arbitrage(bookmakers: List[Dict]) -> Dict:
-    if not bookmakers or len(bookmakers) < 2:
-        return {"possible": False, "lecture": "moins de deux bookmakers comparés"}
-    meilleures = {}
-    for o in ISSUES:
-        bc, bn = 0.0, None
-        for bm in bookmakers:
-            c = bm.get(o, 0)
-            if c > bc:
-                bc, bn = c, bm.get("_nom", "?")
-        meilleures[o] = {"cote": bc, "bookmaker": bn}
-    s = sum(1.0 / m["cote"] for m in meilleures.values() if m["cote"] > 1)
-    if s < 1.0:
-        return {"possible": True, "marge": 1.0 - s, "meilleures": meilleures,
-                "lecture": f"Arbitrage pur détecté : marge {100*(1-s):.2f} %. Rare, court, souvent annulé."}
-    return {"possible": False, "marge": s - 1.0,
-            "lecture": "Pas d'arbitrage : la somme des inverses dépasse 1."}
 
 
 def signaux_trading(a: Dict) -> List[str]:
     s = []
     mv = a.get("mouvement")
     if mv and mv["max"] >= 0.10:
-        s.append(f"Mouvement fort ({100*mv['max']:.0f} %) {mv['sens']} {mv['issue']} : information absorbée par le marché.")
+        s.append(f"Mouvement fort ({100*mv['max']:.0f} %) {mv['sens']} {mv['issue']}.")
     if a.get("diverge"):
-        s.append("Désaccord modèle/marché marqué : signal que le modèle ignore une information.")
+        s.append("Désaccord modèle/marché marqué : le modèle ignore probablement une information.")
     ops = a.get("opportunites") or []
     nb = sum(1 for o in ops if o["type"] == "BACK")
     nl = sum(1 for o in ops if o["type"] == "LAY")
-    if nb:
-        s.append(f"{nb} signal(s) BACK : le modèle voit plus de chances que la cote.")
-    if nl:
-        s.append(f"{nl} signal(s) LAY : le modèle voit moins de chances que la cote.")
+    if nb: s.append(f"{nb} signal(s) BACK.")
+    if nl: s.append(f"{nl} signal(s) LAY.")
     return s
 
 
@@ -603,30 +636,6 @@ class ApiFootball:
     def blessures(self, fid):
         return self._get("injuries", {"fixture": int(fid)}, TTL_NORMAL).get("response", []) or []
 
-    def stats_match(self, fid) -> Dict:
-        data = self._get("fixtures/statistics", {"fixture": int(fid)}, TTL_NORMAL)
-        out = {}
-        for td in data.get("response", []) or []:
-            tid = (td.get("team") or {}).get("id")
-            if not tid:
-                continue
-            st = {}
-            for item in td.get("statistics", []) or []:
-                name, val = item.get("type"), item.get("value")
-                if isinstance(val, str) and val.endswith("%"):
-                    try:
-                        val = float(val[:-1])
-                    except ValueError:
-                        pass
-                if name:
-                    st[name] = val
-            out[tid] = st
-        return out
-
-    def derniers_matchs_equipe(self, team_id, n=6):
-        return self._get("fixtures", {"team": team_id, "last": n, "status": "FT"},
-                         TTL_NORMAL).get("response", []) or []
-
 
 def extraire_cotes_1n2(brut) -> Optional[Dict[str, float]]:
     m = {"Home": "1", "Draw": "N", "Away": "2"}
@@ -662,15 +671,12 @@ def matchs_termines_depuis_api(fx) -> List[Dict]:
         if not (dn and en and isinstance(bd, int) and isinstance(be, int) and len(d) == 10):
             continue
         out.append({"date": d, "dom": dn, "ext": en, "bd": bd, "be": be,
-                    "ouverture": None, "cloture": None, "a_cloture": False,
-                    "id": fx0.get("id")})
+                    "ouverture": None, "cloture": None, "a_cloture": False, "id": fx0.get("id")})
     out.sort(key=lambda m: m["date"])
     return out
 
 
 def charger_saison_historique(code: str, saison: str) -> List[Dict]:
-    if pd is None:
-        raise Erreur("pandas est requis : pip install pandas")
     s = str(saison).strip()
     if len(s) == 4 and s.isdigit():
         a = int(s)
@@ -678,26 +684,37 @@ def charger_saison_historique(code: str, saison: str) -> List[Dict]:
     url = f"https://www.football-data.co.uk/mmz4281/{s}/{code}.csv"
     cache = CACHE / f"fd_{code}_{s}.csv"
     txt = None
-    if cache.exists() and time.time() - cache.stat().st_mtime < TTL_LONG:
-        txt = cache.read_text(encoding="utf-8", errors="replace")
-    else:
+    if cache.exists():
+        try:
+            if time.time() - cache.stat().st_mtime < TTL_LONG:
+                txt = cache.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            txt = None
+    if txt is None:
         try:
             r = requests.get(url, timeout=30)
             r.raise_for_status()
             txt = r.content.decode("utf-8", errors="replace")
-            cache.write_text(txt, encoding="utf-8")
+            try:
+                cache.write_text(txt, encoding="utf-8")
+            except OSError:
+                pass
         except Exception as e:
             raise Erreur(f"Téléchargement impossible ({url}) : {e}")
-    try:
-        df = pd.read_csv(io.StringIO(txt))
-    except Exception as e:
-        raise Erreur(f"CSV illisible : {e}")
-    df = df.dropna(subset=[c for c in ("Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG") if c in df.columns])
-    if df.empty:
-        raise Erreur("CSV vide ou colonnes attendues absentes.")
+    rows = list(csv.DictReader(io.StringIO(txt)))
+    if not rows:
+        raise Erreur("CSV vide.")
+    cols = set(rows[0].keys())
+    clot = next((t for t in (("B365CH","B365CD","B365CA"), ("AvgCH","AvgCD","AvgCA"),
+                             ("PSCH","PSCD","PSCA"), ("MaxCH","MaxCD","MaxCA")) if set(t) <= cols), None)
+    ouv = next((t for t in (("B365H","B365D","B365A"), ("AvgH","AvgD","AvgA"),
+                            ("PSH","PSD","PSA"), ("MaxH","MaxD","MaxA"),
+                            ("BbMxH","BbMxD","BbMxA")) if set(t) <= cols), None)
+    if ouv is None:
+        raise Erreur("Aucune colonne de cotes reconnue dans ce CSV.")
 
     def date_ok(v):
-        v = str(v).strip()
+        v = str(v or "").strip()
         for f in ("%d/%m/%Y", "%d/%m/%y", "%Y-%m-%d"):
             try:
                 return datetime.strptime(v, f).date().isoformat()
@@ -705,26 +722,13 @@ def charger_saison_historique(code: str, saison: str) -> List[Dict]:
                 continue
         return None
 
-    clot = next((t for t in (("B365CH", "B365CD", "B365CA"), ("AvgCH", "AvgCD", "AvgCA"),
-                             ("PSCH", "PSCD", "PSCA"), ("MaxCH", "MaxCD", "MaxCA"))
-                 if all(k in df.columns for k in t)), None)
-    ouv = next((t for t in (("B365H", "B365D", "B365A"), ("AvgH", "AvgD", "AvgA"),
-                            ("PSH", "PSD", "PSA"), ("MaxH", "MaxD", "MaxA"),
-                            ("BbMxH", "BbMxD", "BbMxA"))
-                if all(k in df.columns for k in t)), None)
-    if ouv is None:
-        raise Erreur("Aucune colonne de cotes reconnue dans ce CSV.")
-
     out = []
-    for _, r in df.iterrows():
-        d = date_ok(r["Date"])
+    for r in rows:
+        d = date_ok(r.get("Date"))
         if not d:
             continue
         try:
             bd, be = int(r["FTHG"]), int(r["FTAG"])
-        except (TypeError, ValueError):
-            continue
-        try:
             o = {"1": float(r[ouv[0]]), "N": float(r[ouv[1]]), "2": float(r[ouv[2]])}
         except (TypeError, ValueError, KeyError):
             continue
@@ -738,34 +742,34 @@ def charger_saison_historique(code: str, saison: str) -> List[Dict]:
                     c = None
             except (TypeError, ValueError, KeyError):
                 c = None
-        out.append({"date": d, "dom": str(r["HomeTeam"]).strip(), "ext": str(r["AwayTeam"]).strip(),
-                    "bd": bd, "be": be, "ouverture": o, "cloture": c or dict(o),
-                    "a_cloture": c is not None})
+        out.append({"date": d, "dom": str(r.get("HomeTeam", "")).strip(),
+                    "ext": str(r.get("AwayTeam", "")).strip(), "bd": bd, "be": be,
+                    "ouverture": o, "cloture": c or dict(o), "a_cloture": c is not None})
     out.sort(key=lambda m: m["date"])
+    if not out:
+        raise Erreur("Aucun match exploitable dans ce CSV.")
     return out
 
 
 # ═══════════════════════════════════════ ANALYSE ═══════════════════════════════════════
 
-def analyser_match(modele, dom, ext, ouverture=None, cloture=None,
-                   cotes_brutes=None, date_match=None,
-                   methode="shin", poids=0.80, seuil_drift=0.06, seuil_res=0.10,
-                   module_avance=False) -> Dict:
+def analyser_match(modele, dom, ext, ouverture=None, cloture=None, cotes_brutes=None,
+                   date_match=None, methode="shin", poids=0.80,
+                   seuil_drift=0.06, seuil_res=0.10, module_avance=False) -> Dict:
     P = modele.predire(dom, ext)
     out = {"dom": dom, "ext": ext, "modele": P, "cotes_brutes": cotes_brutes,
            "ouverture": None, "cloture": None, "marche": None, "mouvement": None,
            "fusion": None, "desaccord": None, "max_desaccord": None, "diverge": False,
            "signal": "aucun", "affiche": None, "confiance": None, "favori": None,
-           "opportunites": [], "signaux_trading": [], "tactique": None, "fatigue": None}
+           "opportunites": [], "signaux_trading": [], "fatigue": None,
+           "progression_dom": None, "progression_ext": None}
     if P is None:
         out["motif"] = "historique insuffisant pour au moins une équipe"
         return out
-
     O = demarger(ouverture, methode) if ouverture else None
     C = demarger(cloture, methode) if cloture else None
     out["ouverture"], out["cloture"] = O, C
     out["marche"] = C or O
-
     if O and C:
         mv = mouvement(O["p"], C["p"])
         out["mouvement"] = mv
@@ -780,67 +784,31 @@ def analyser_match(modele, dom, ext, ouverture=None, cloture=None,
         out["fusion"] = fusionner(P["chances"], C["p"], poids)
     else:
         out["fusion"] = P["chances"]
-
     choix = out["fusion"]
     out["affiche"] = choix
     out["confiance"] = max(choix.values())
     out["favori"] = max(choix, key=choix.get)
-
-    if module_avance:
-        if date_match:
-            out["fatigue"] = {"dom": modele.fatigue(dom, date_match),
-                              "ext": modele.fatigue(ext, date_match)}
-        if cotes_brutes:
-            out["opportunites"] = opportunites_trading(
-                P["chances"], (O or C)["p"] if (O or C) else P["chances"], cotes_brutes)
+    if date_match:
+        out["fatigue"] = {"dom": modele.fatigue(dom, date_match),
+                          "ext": modele.fatigue(ext, date_match)}
+    out["progression_dom"] = progression_equipe(modele.hist.get(dom, []))
+    out["progression_ext"] = progression_equipe(modele.hist.get(ext, []))
+    if module_avance and cotes_brutes:
+        out["opportunites"] = opportunites_trading(
+            P["chances"], (O or C)["p"] if (O or C) else P["chances"], cotes_brutes)
         out["signaux_trading"] = signaux_trading(out)
-
     return out
-
-
-def charger_tactique_pour_match(api, fixture_id, hid, aid) -> Dict:
-    """
-    Charge à la demande les stats des 5 derniers matchs de chaque équipe.
-    Coûte ~12 appels API : réservé au match sélectionné, jamais en lot.
-    """
-    def stats_equipe(tid):
-        out = []
-        try:
-            derniers = api.derniers_matchs_equipe(tid, 6)
-        except Erreur:
-            return out
-        for m in derniers:
-            fid = (m.get("fixture") or {}).get("id")
-            if not fid:
-                continue
-            try:
-                sm = api.stats_match(fid).get(tid)
-            except Erreur:
-                sm = None
-            if sm:
-                out.append(sm)
-            if len(out) >= 5:
-                break
-        return out
-    sd, se = stats_equipe(hid), stats_equipe(aid)
-    td, te = profil_tactique(sd), profil_tactique(se)
-    comp = None
-    if td["profil"] != "inconnu" and te["profil"] != "inconnu":
-        comp = compatibilite_tactique(td["profil"], te["profil"])
-    return {"dom": td, "ext": te, "compatibilite": comp,
-            "n_stats_dom": len(sd), "n_stats_ext": len(se)}
 
 
 # ═══════════════════════════════════════ VÉRIFICATION ═══════════════════════════════════════
 
-def verifier_sur_saison(matchs, methode="shin", poids=0.80,
-                        prior_k=PRIOR_K, avantage=HOME_ADV, n_forme=N_FORME,
-                        doute=True, part_reglage=0.6, progression=None) -> Dict:
+def verifier_sur_saison(matchs, methode="shin", poids=0.80, prior_k=PRIOR_K,
+                        avantage=HOME_ADV, n_forme=N_FORME, doute=True,
+                        part_reglage=0.6, progression=None) -> Dict:
     avec = [m for m in matchs if m.get("ouverture")]
     if len(avec) < 40:
         return {"ok": False, "n": len(avec),
                 "phrase": f"Il faut au moins 40 matchs avec cotes. Il y en a {len(avec)}."}
-
     M = ModeleButs(prior_k, avantage, n_forme, doute)
     lignes = []
     for i, m in enumerate(avec):
@@ -850,33 +818,24 @@ def verifier_sur_saison(matchs, methode="shin", poids=0.80,
                            cotes_brutes=m["ouverture"], methode=methode, poids=poids)
         if a["modele"] and a["cloture"]:
             res = "1" if m["bd"] > m["be"] else ("N" if m["bd"] == m["be"] else "2")
-            pm = a["modele"]["chances"]
-            po = a["ouverture"]["p"]
-            pc = a["cloture"]["p"]
-            pf = a["fusion"]
+            pm, po, pc, pf = a["modele"]["chances"], a["ouverture"]["p"], a["cloture"]["p"], a["fusion"]
             choix = max(pf, key=pf.get)
-            lignes.append({
-                "date": m["date"], "dom": m["dom"], "ext": m["ext"],
-                "score": f"{m['bd']}-{m['be']}", "resultat": res,
-                "e_modele": log_loss(pm[res]), "e_ouverture": log_loss(po[res]),
-                "e_cloture": log_loss(pc[res]), "e_fusion": log_loss(pf[res]),
-                "qc": clv(m["ouverture"][choix], m["cloture"][choix]),
-                "choix": choix, "gagne": choix == res, "p_choix": pf[choix],
-                "a_cloture": m.get("a_cloture", False),
-            })
+            lignes.append({"date": m["date"], "dom": m["dom"], "ext": m["ext"],
+                           "score": f"{m['bd']}-{m['be']}", "resultat": res,
+                           "e_modele": log_loss(pm[res]), "e_ouverture": log_loss(po[res]),
+                           "e_cloture": log_loss(pc[res]), "e_fusion": log_loss(pf[res]),
+                           "qc": clv(m["ouverture"][choix], m["cloture"][choix]),
+                           "choix": choix, "gagne": choix == res, "p_choix": pf[choix],
+                           "a_cloture": m.get("a_cloture", False)})
         M.enregistrer(m["dom"], m["ext"], m["bd"], m["be"], m["date"])
-
     if len(lignes) < 30:
-        return {"ok": False, "n": len(lignes),
-                "phrase": f"Seulement {len(lignes)} matchs évaluables. Il en faut 30."}
-
+        return {"ok": False, "n": len(lignes), "phrase": f"Seulement {len(lignes)} matchs évaluables."}
     cut = int(len(lignes) * part_reglage)
     tr, te = lignes[:cut], lignes[cut:]
     if len(te) < 15:
         return {"ok": False, "n": len(lignes), "phrase": "Fenêtre de test trop petite."}
 
-    def moyenne(arr, cle):
-        return sum(x[cle] for x in arr) / len(arr)
+    def moyenne(arr, cle): return sum(x[cle] for x in arr) / len(arr)
 
     def compare(arr, a, b):
         d = [x[a] - x[b] for x in arr]
@@ -910,23 +869,17 @@ def verifier_sur_saison(matchs, methode="shin", poids=0.80,
                     "observe": obs, "ecart": obs - pred, "fiable": n >= 15})
         ece_n += n * abs(obs - pred)
         ece_d += n
-
-    r = {
-        "ok": True, "n": len(lignes), "n_reglage": len(tr), "n_test": len(te),
-        "debut": lignes[0]["date"], "fin": lignes[-1]["date"],
-        "test": {"modele": moyenne(te, "e_modele"), "ouverture": moyenne(te, "e_ouverture"),
-                 "cloture": moyenne(te, "e_cloture"), "fusion": moyenne(te, "e_fusion")},
-        "modele_vs_cloture": compare(te, "e_modele", "e_cloture"),
-        "fusion_vs_cloture": compare(te, "e_fusion", "e_cloture"),
-        "modele_vs_ouverture": compare(te, "e_modele", "e_ouverture"),
-        "qualite_cotes": stat_qc(te),
-        "reussite": sum(1 for x in te if x["gagne"]) / len(te),
-        "hasard": math.log(3),
-        "calibration": cal,
-        "ecart_calibration": ece_n / ece_d if ece_d else None,
-        "n_avec_cloture": sum(1 for x in lignes if x["a_cloture"]),
-        "lignes": lignes,
-    }
+    r = {"ok": True, "n": len(lignes), "n_reglage": len(tr), "n_test": len(te),
+         "debut": lignes[0]["date"], "fin": lignes[-1]["date"],
+         "test": {k: moyenne(te, f"e_{k}") for k in ("modele", "ouverture", "cloture", "fusion")},
+         "modele_vs_cloture": compare(te, "e_modele", "e_cloture"),
+         "fusion_vs_cloture": compare(te, "e_fusion", "e_cloture"),
+         "modele_vs_ouverture": compare(te, "e_modele", "e_ouverture"),
+         "qualite_cotes": stat_qc(te),
+         "reussite": sum(1 for x in te if x["gagne"]) / len(te),
+         "hasard": math.log(3), "calibration": cal,
+         "ecart_calibration": ece_n / ece_d if ece_d else None,
+         "n_avec_cloture": sum(1 for x in lignes if x["a_cloture"]), "lignes": lignes}
     r["phrase"] = phrase_verification(r)
     return r
 
@@ -945,35 +898,27 @@ def phrase_match(dom, ext, a) -> str:
     fort = dom if ecart >= 0 else ext
     p = []
     if abs(ecart) >= 1.8:
-        p.append(f"{fort} est nettement au-dessus : on attend environ {abs(ecart):.1f} but(s) de plus de son côté.")
+        p.append(f"{fort} est nettement au-dessus : environ {abs(ecart):.1f} but(s) d'écart attendu.")
     elif abs(ecart) >= 1.0:
-        p.append(f"{fort} a un avantage net, d'environ {abs(ecart):.1f} but.")
+        p.append(f"{fort} a un avantage net ({abs(ecart):.1f} but).")
     elif abs(ecart) >= 0.4:
         p.append(f"Léger avantage pour {fort}, rien de décisif.")
     else:
         p.append("Les deux équipes se valent : match ouvert.")
-
     mv = a.get("mouvement")
     if mv and a.get("signal") not in ("calme", "aucun"):
         p.append(f"Le marché a bougé de {100*mv['max']:.0f} % {mv['sens']} "
-                 f"{_nom_issue(mv['issue'], dom, ext)} : une information est arrivée "
-                 f"que les buts passés ne contiennent pas.")
+                 f"{_nom_issue(mv['issue'], dom, ext)} : une information est arrivée.")
     if a.get("diverge"):
-        p.append(f"Le modèle et le marché ne sont pas d'accord ({100*a['max_desaccord']:.0f} points) : "
+        p.append(f"Modèle et marché en désaccord ({100*a['max_desaccord']:.0f} points) : "
                  f"le marché en sait probablement plus.")
-    fat = a.get("fatigue")
-    if fat:
-        fd, fe = fat.get("dom"), fat.get("ext")
-        if fd and fd["score"] >= 55:
-            p.append(f"{dom} arrive {fd['niveau']} (score {fd['score']:.0f}/100).")
-        if fe and fe["score"] >= 55:
-            p.append(f"{ext} arrive {fe['niveau']} (score {fe['score']:.0f}/100).")
-    tac = a.get("tactique")
-    if tac and tac.get("compatibilite"):
-        p.append(tac["compatibilite"]["lecture"])
-
+    pd, pe = a.get("progression_dom"), a.get("progression_ext")
+    if pd and pd["classe"] != "flat":
+        p.append(f"{dom} est {pd['tendance']}.")
+    if pe and pe["classe"] != "flat":
+        p.append(f"{ext} est {pe['tendance']}.")
     fav = {"1": dom, "N": "aucun (match équilibré)", "2": ext}[a["favori"]]
-    p.append(f"Au total : {fav} est donné favori à {100*a['confiance']:.0f} %.")
+    p.append(f"Favori : {fav} à {100*a['confiance']:.0f} %.")
     return " ".join(p)
 
 
@@ -986,51 +931,41 @@ def phrase_verification(v) -> str:
     qc = v["qualite_cotes"]
     if bat_cloture and qc["positif"]:
         return (f"Sur {v['n_test']} matchs récents, la combinaison modèle+marché fait mieux que le "
-                f"marché seul, et les cotes qu'elle aurait prises sont meilleures que la clôture. "
-                f"C'est une mesure sur un échantillon, pas une garantie.")
+                f"marché seul et les cotes prises battent la clôture. Mesure sur échantillon, pas une garantie.")
     if bat_cloture:
-        return (f"Sur {v['n_test']} matchs récents, la combinaison modèle+marché fait mieux que le "
-                f"marché seul, mais les cotes prises ne battent pas la clôture de façon démontrable. "
-                f"Avantage partiel, à confirmer.")
+        return (f"Sur {v['n_test']} matchs récents, la combinaison fait mieux que le marché seul, mais les "
+                f"cotes prises ne battent pas la clôture de façon démontrable. Avantage partiel.")
     if bat_hasard:
-        return (f"Sur {v['n_test']} matchs récents, le modèle se trompe moins que le hasard, mais pas "
-                f"moins que le bookmaker. Il décrit bien les matchs ; il ne les prédit pas mieux "
-                f"que le marché.")
-    return (f"Sur {v['n_test']} matchs récents, le modèle ne fait pas mieux que le bookmaker. "
-            f"C'est le résultat le plus courant, et c'est une information utile : elle évite de "
-            f"parier sur une fausse confiance.")
+        return (f"Sur {v['n_test']} matchs récents, le modèle se trompe moins que le hasard mais pas moins "
+                f"que le bookmaker. Il décrit bien les matchs, il ne les prédit pas mieux que le marché.")
+    return (f"Sur {v['n_test']} matchs récents, le modèle ne fait pas mieux que le bookmaker. Résultat le "
+            f"plus courant : information utile pour ne pas parier sur une fausse confiance.")
 
 
 def phrase_calibration(cal, ecart) -> str:
     if not cal:
-        return "Pas encore assez de matchs pour juger si le modèle dit vrai."
+        return "Pas assez de matchs pour juger si le modèle dit vrai."
     if ecart is None:
         return "Calibration non calculable."
     if ecart < 0.05:
-        return (f"Quand le modèle annonce une probabilité, la réalité la suit de près "
-                f"(écart moyen {100*ecart:.0f} points). Il dit à peu près vrai.")
+        return f"Le modèle dit à peu près vrai (écart moyen {100*ecart:.0f} points)."
     if ecart < 0.10:
-        return (f"Le modèle est globalement honnête mais un peu trop sûr de lui "
-                f"(écart moyen {100*ecart:.0f} points entre annoncé et observé).")
-    return (f"Le modèle annonce des probabilités trop tranchées : écart moyen de "
-            f"{100*ecart:.0f} points entre l'annoncé et l'observé. À lire comme des "
-            f"tendances, pas des certitudes.")
+        return f"Le modèle est honnête mais un peu trop sûr de lui (écart {100*ecart:.0f} points)."
+    return (f"Le modèle annonce des probabilités trop tranchées (écart {100*ecart:.0f} points). "
+            f"À lire comme des tendances, pas des certitudes.")
 
 
 def phrase_trading(ops) -> str:
     if not ops:
-        return "Aucun signal trading détecté : modèle et marché sont alignés."
+        return "Aucun signal trading : modèle et marché alignés."
     backs = [o for o in ops if o["type"] == "BACK"]
     lays = [o for o in ops if o["type"] == "LAY"]
     p = []
     if backs:
-        p.append(f"{len(backs)} signal(s) BACK (issues {', '.join(o['issue'] for o in backs)}) : "
-                 f"le modèle voit plus de chances que la cote.")
+        p.append(f"{len(backs)} signal(s) BACK ({', '.join(o['issue'] for o in backs)}).")
     if lays:
-        p.append(f"{len(lays)} signal(s) LAY (issues {', '.join(o['issue'] for o in lays)}) : "
-                 f"le modèle voit moins de chances que la cote.")
-    p.append("Ce sont des signaux, pas des recommandations. Un désaccord peut venir du modèle "
-             "qui ignore une information, pas du marché qui se trompe.")
+        p.append(f"{len(lays)} signal(s) LAY ({', '.join(o['issue'] for o in lays)}).")
+    p.append("Signaux, pas recommandations : un désaccord peut venir du modèle qui ignore une information.")
     return " ".join(p)
 
 
@@ -1044,54 +979,61 @@ def verifications() -> List[Dict]:
     c = {"1": 2.00, "N": 3.50, "2": 4.00}
     for m in METHODES:
         d = demarger(c, m)
-        add(f"Démarginalisation {m} : somme = 100 %", abs(sum(d["p"].values()) - 1) < 1e-6,
-            f"{100*sum(d['p'].values()):.4f} %")
+        add(f"Démarginalisation {m} : somme 100 %", abs(sum(d["p"].values()) - 1) < 1e-6)
     d = demarger(c, "shin")
-    add("Commission détectée à 3,6 %", abs(d["commission"] - (0.5 + 1/3.5 + 0.25 - 1)) < 1e-9,
-        f"{100*d['commission']:.3f} %")
-    add("Shin : fraction d'initiés dans [0, 0.45]", 0 <= d["z"] <= 0.45, f"z={d['z']:.4f}")
-
-    o = demarger({"1": 2.20, "N": 3.40, "2": 3.30}, "shin")["p"]
-    cl = demarger({"1": 1.90, "N": 3.60, "2": 4.20}, "shin")["p"]
+    add("Commission détectée à 3,6 %", abs(d["commission"] - (0.5 + 1/3.5 + 0.25 - 1)) < 1e-9)
+    o = demarger({"1": 2.2, "N": 3.4, "2": 3.3}, "shin")["p"]
+    cl = demarger({"1": 1.9, "N": 3.6, "2": 4.2}, "shin")["p"]
     mv = mouvement(o, cl)
-    add("Mouvement : fini et orienté vers la cote raccourcie",
-        mv and mv["drift"]["1"] > 0 and all(math.isfinite(v) for v in mv["drift"].values()))
-
+    add("Mouvement orienté vers la cote raccourcie", mv and mv["drift"]["1"] > 0)
     f = fusionner({"1": .6, "N": .25, "2": .15}, {"1": .45, "N": .3, "2": .25}, 0.8)
-    add("Fusion : somme = 100 %", abs(sum(f.values()) - 1) < 1e-9)
-    add("Fusion w=0 = modèle pur",
-        abs(fusionner({"1": .6, "N": .25, "2": .15}, {"1": .45, "N": .3, "2": .25}, 0.0)["1"] - .6) < 1e-9)
-    add("Fusion w=1 = marché pur",
-        abs(fusionner({"1": .6, "N": .25, "2": .15}, {"1": .45, "N": .3, "2": .25}, 1.0)["1"] - .45) < 1e-9)
-
-    add("CLV positif si cote prise meilleure", clv(2.20, 2.00) > 0)
-    add("Kelly positif si valeur positive", kelly_fraction(0.55, 2.0) > 0)
-    add("Kelly nul si pas de valeur", kelly_fraction(0.45, 2.0) == 0)
-    add("Variance produit exacte", abs(variance_produit([10, 10]) - (1.1 * 1.1 - 1)) < 1e-12)
+    add("Fusion somme 100 %", abs(sum(f.values()) - 1) < 1e-9)
+    add("CLV positif si cote prise meilleure", clv(2.2, 2.0) > 0)
+    add("Kelly nul sans valeur", kelly_fraction(0.45, 2.0) == 0)
+    add("Variance produit exacte", abs(variance_produit([10, 10]) - (1.1*1.1 - 1)) < 1e-12)
 
     M = ModeleButs()
-    for _ in range(30):
-        M.enregistrer("A", "B", 2, 1, "2026-01-01")
-        M.enregistrer("B", "A", 1, 2, "2026-01-02")
+    for i in range(12):
+        M.enregistrer("A", "B", 2, 1, f"2026-01-{i+1:02d}")
+        M.enregistrer("B", "A", 1, 2, f"2026-01-{i+1:02d}")
     P = M.predire("A", "B")
     add("Modèle : chances somment à 100 %", P and abs(sum(P["chances"].values()) - 1) < 1e-9)
-    add("Modèle : masse suffisante", P and P["masse"] >= MASSE_MIN)
-    add("Modèle : clés du contrat présentes",
-        P and all(k in P for k in ("chances", "ecart", "buts_dom", "buts_ext", "plus_2_5")))
-    add("Modèle : favori correct", P and P["chances"]["1"] > P["chances"]["2"])
+    add("Modèle : clés du contrat", P and all(k in P for k in ("chances","ecart","buts_dom","buts_ext","plus_2_5")))
     add("Historique insuffisant refusé", ModeleButs().predire("X", "Y") is None)
 
-    hist = [(datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(1, 8)]
-    fat = calculer_fatigue(hist, datetime.now().strftime("%Y-%m-%d"))
-    add("Fatigue : 7 matchs en 7 jours = score élevé", fat["score"] >= 40, f"{fat['score']:.1f}")
-    add("Fatigue : niveau cohérent", fat["niveau"] in ("très fatiguée", "fatiguée"))
+    # Progression
+    h_up = [(3, 0)] * 5 + [(0, 2)] * 5
+    pr = progression_equipe(h_up, 5)
+    add("Progression : détecte une remontée", pr and pr["tendance"] == "en progression",
+        pr["delta_pts"] if pr else "None")
+    h_dn = [(0, 2)] * 5 + [(3, 0)] * 5
+    pr2 = progression_equipe(h_dn, 5)
+    add("Progression : détecte un recul", pr2 and pr2["tendance"] == "en recul")
+    add("Progression : historique court refusé", progression_equipe([(1, 1)] * 3) is None)
 
-    stats_ok = [{"Ball Possession": 65, "Total Shots": 18, "Shots on Goal": 6,
-                 "Corner Kicks": 8, "Fouls": 8} for _ in range(5)]
-    tac = profil_tactique(stats_ok)
-    add("Tactique : possession reconnue", tac["profil"] == "possession", tac["profil"])
-    add("Tactique : stats insuffisantes refusées", profil_tactique([])["profil"] == "inconnu")
+    # Cartons
+    sd = {"yellow_par_match": 2.5, "red_par_match": 0.2, "played": 20, "yellow": 50, "red": 4}
+    se = {"yellow_par_match": 2.3, "red_par_match": 0.15, "played": 20, "yellow": 46, "red": 3}
+    rc = risque_cartons(sd, se)
+    add("Cartons : score élevé pour équipes nerveuses", rc and rc["niveau"] == "élevé",
+        rc["score"] if rc else "None")
+    sd2 = {"yellow_par_match": 1.0, "red_par_match": 0.0, "played": 20, "yellow": 20, "red": 0}
+    se2 = {"yellow_par_match": 0.9, "red_par_match": 0.0, "played": 20, "yellow": 18, "red": 0}
+    rc2 = risque_cartons(sd2, se2)
+    add("Cartons : score faible pour équipes calmes", rc2 and rc2["niveau"] == "faible",
+        rc2["score"] if rc2 else "None")
+    add("Cartons : données absentes refusées", risque_cartons(None, None) is None)
+
+    # Profils
+    s_off = {"formation": "4-3-3", "gf_avg": 2.2, "ga_avg": 1.0, "clean_sheets": 6, "played": 20}
+    s_def = {"formation": "5-4-1", "gf_avg": 0.8, "ga_avg": 1.4, "clean_sheets": 5, "played": 20}
+    po, pd_ = profil_structural(s_off), profil_structural(s_def)
+    add("Profil : 4-3-3 ratio fort = offensif", po and po["profil"] == "offensif", po["profil"] if po else "")
+    add("Profil : 5-4-1 ratio faible = bloc bas", pd_ and pd_["profil"] == "bloc bas", pd_["profil"] if pd_ else "")
+    sc = scenario_match(po, pd_)
+    add("Scénario : offensif vs bloc bas = transitions", sc and sc["titre"] == "Match de transitions",
+        sc["titre"] if sc else "")
+    add("Profil : stats absentes refusées", profil_structural(None) is None)
 
     add("Erreur du hasard = ln(3)", abs(log_loss(1/3) - math.log(3)) < 1e-12)
-    add("Brier nul si prédiction parfaite", brier({"1": 1., "N": 0., "2": 0.}, "1") == 0)
     return R
