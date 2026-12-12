@@ -1,4 +1,11 @@
-
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+.env
+.streamlit/secrets.toml
+cache/
+data/
+logs/
+.DS_Store
+Thumbs.db
