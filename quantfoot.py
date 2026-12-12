@@ -1,19 +1,14 @@
 """
 QuantFoot — moteur d'analyse football.
 
-Quatre sources d'information combinées :
-  1. Modèle de buts interne (Dixon-Coles simplifié, Gamma-Poisson)
-  2. Prédiction officielle d'API-Football (/predictions)
-  3. Cotes du marché (/odds)
-  4. Contexte : blessures (/injuries), forme, stats de saison
+Quatre sources combinées :
+  1. Modèle de buts interne (Gamma-Poisson, régularisé, avec incertitude)
+  2. Prédiction officielle API-Football (/predictions)
+  3. Cotes du marché (/odds), démargées
+  4. Contexte : blessures (/injuries), stats saison, forme, H2H
 
-Chaque match produit :
-  - des chances calculées (1/N/2, over 2.5, BTTS)
-  - un écart de niveau entre équipes
-  - une liste d'absents
-  - la prédiction de l'API
-  - les cotes du marché si disponibles
-  - une explication en français
+Chaque match produit des chances, un écart de niveau, une liste d'absents,
+la prédiction de l'API, les cotes, et une explication en français.
 
 Aucun chiffre inventé. Aucune recommandation de mise.
 """
@@ -24,16 +19,10 @@ import math
 import time
 import hashlib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import requests
-
-try:
-    import numpy as np
-except ImportError:
-    np = None
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / "cache"
@@ -47,10 +36,9 @@ HOME_ADV = 1.12
 N_FORME = 12
 MIN_MATCHS_EQUIPE = 3
 
-# Cache TTL en secondes
-TTL_COURT = 300      # 5 min : matchs du jour, cotes live
-TTL_NORMAL = 3600    # 1h : blessures, stats
-TTL_LONG = 86400     # 24h : historique saison
+TTL_COURT = 300
+TTL_NORMAL = 3600
+TTL_LONG = 86400
 
 LIGUES = {
     39: "Angleterre — Premier League",
@@ -70,22 +58,16 @@ class Erreur(Exception):
     pass
 
 
-# ══════════════════════════════════════════════════════════════
-# CALCULS DE BASE
-# ══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════ CALCULS ═══════════════════════════════════════
 
 def _poisson(k: int, lam: float) -> float:
-    """P(X=k) pour X ~ Poisson(lambda)."""
     if lam <= 0:
         return 1.0 if k == 0 else 0.0
     return math.exp(k * math.log(lam) - lam - math.lgamma(k + 1))
 
 
 def _binomiale_negative(k: int, alpha: float, beta: float) -> float:
-    """
-    Prédiction quand la moyenne est incertaine (Gamma-Poisson).
-    Plus de variance que Poisson = plus prudent.
-    """
+    """Prédiction quand la moyenne est incertaine (mélange Gamma-Poisson)."""
     if alpha <= 0 or beta <= 0 or k < 0:
         return 0.0
     return math.exp(
@@ -96,7 +78,6 @@ def _binomiale_negative(k: int, alpha: float, beta: float) -> float:
 
 
 def _variance_produit(alphas: List[float]) -> float:
-    """Variance relative du produit de Gamma indépendantes."""
     r = 1.0
     for a in alphas:
         if a <= 0:
@@ -105,17 +86,8 @@ def _variance_produit(alphas: List[float]) -> float:
     return r - 1.0
 
 
-# ══════════════════════════════════════════════════════════════
-# DÉMARGIALISATION — retirer la commission du bookmaker
-# ══════════════════════════════════════════════════════════════
-
 def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
-    """
-    3 cotes 2.00 / 3.50 / 4.00 donnent 50 % + 28,6 % + 25 % = 103,6 %.
-    Les 3,6 % en trop sont la commission. On la retire pour comparer.
-
-    Retourne {"p": {"1": 0.50, "N": 0.29, "2": 0.21}, "commission": 0.036, "methode": "shin"}
-    """
+    """Retire la commission du bookmaker pour obtenir de vraies probabilités."""
     if not cotes or any(o not in cotes for o in ISSUES):
         raise Erreur("cotes incomplètes")
     inv = []
@@ -129,13 +101,12 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
         t = B or 1.0
         return {"p": {o: inv[i] / t for i, o in enumerate(ISSUES)},
                 "commission": 0.0, "methode": methode}
-
     if methode == "proportionnelle":
         p = [v / B for v in inv]
     elif methode == "egale":
         d = (B - 1.0) / len(inv)
         p = [max(1e-6, v - d) for v in inv]
-    else:  # shin par défaut
+    else:
         def f(zz):
             return [(math.sqrt(zz * zz + 4 * (1 - zz) * v * v / B) - zz) / (2 * (1 - zz))
                     for v in inv]
@@ -156,9 +127,7 @@ def demarger(cotes: Dict[str, float], methode: str = "shin") -> Dict:
             "commission": B - 1.0, "methode": methode}
 
 
-# ══════════════════════════════════════════════════════════════
-# MODÈLE DE BUTS
-# ══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════ MODÈLE ═══════════════════════════════════════
 
 @dataclass
 class Force:
@@ -171,10 +140,6 @@ class Force:
 
 
 class ModeleButs:
-    """
-    Estime la force de chaque équipe sur ses matchs récents.
-    Régularise vers la moyenne quand l'historique est court.
-    """
     def __init__(self, prior_k=PRIOR_K, home_adv=HOME_ADV,
                  n_forme=N_FORME, incertitude=True):
         self.prior_k = float(prior_k)
@@ -207,7 +172,6 @@ class ModeleButs:
         return f
 
     def predire(self, dom: str, ext: str) -> Optional[Dict]:
-        """Calcule les chances de chaque issue à partir des forces."""
         fh, fa = self.force(dom), self.force(ext)
         if fh.matchs < MIN_MATCHS_EQUIPE or fa.matchs < MIN_MATCHS_EQUIPE:
             return None
@@ -215,7 +179,6 @@ class ModeleButs:
         le = fa.attaque * fh.defense / self.mu
         if not (0 < lh < 12 and 0 < le < 12):
             return None
-
         if self.incertitude:
             vh = _variance_produit([self.mu * self.prior_k + fh.buts_marques,
                                     self.mu * self.prior_k + fa.buts_pris])
@@ -228,7 +191,6 @@ class ModeleButs:
         else:
             gh = [_poisson(i, lh) for i in range(MAX_BUTS + 1)]
             ge = [_poisson(j, le) for j in range(MAX_BUTS + 1)]
-
         p1 = pn = p2 = plus = masse = 0.0
         for i in range(MAX_BUTS + 1):
             for j in range(MAX_BUTS + 1):
@@ -251,12 +213,9 @@ class ModeleButs:
         }
 
 
-# ══════════════════════════════════════════════════════════════
-# API-FOOTBALL — toutes les sources de données
-# ══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════ API ═══════════════════════════════════════
 
 class ApiFootball:
-    """Client API-Football avec cache disque."""
     BASE = "https://v3.football.api-sports.io"
 
     def __init__(self, cle: str):
@@ -292,11 +251,13 @@ class ApiFootball:
                 if k == 2:
                     self._err(f"{ep}: {e}")
                     raise Erreur(f"Connexion impossible : {e}")
-                time.sleep(2 ** k); continue
+                time.sleep(2 ** k)
+                continue
             if r.status_code == 429:
                 if k == 2:
                     raise Erreur("Quota API atteint.")
-                time.sleep(2 ** k + 1); continue
+                time.sleep(2 ** k + 1)
+                continue
             if r.status_code >= 400:
                 self._err(f"{ep}: HTTP {r.status_code}")
                 raise Erreur(f"Erreur API {r.status_code}")
@@ -321,7 +282,6 @@ class ApiFootball:
             pass
         return d
 
-    # ── Matchs ──
     def matchs_du_jour(self, date_str: str) -> List[Dict]:
         return self._get("fixtures", {"date": date_str, "timezone": "Africa/Abidjan"},
                          TTL_COURT).get("response", []) or []
@@ -334,9 +294,7 @@ class ApiFootball:
         r = self._get("fixtures", {"id": int(fixture_id)}, TTL_NORMAL).get("response", []) or []
         return r[0] if r else {}
 
-    # ── Statistiques ──
     def stats_match(self, fixture_id: int) -> Dict:
-        """Stats d'un match spécifique : possession, tirs, fautes..."""
         data = self._get("fixtures/statistics", {"fixture": int(fixture_id)}, TTL_NORMAL)
         out = {}
         for team_data in data.get("response", []) or []:
@@ -347,14 +305,16 @@ class ApiFootball:
             for item in team_data.get("statistics", []) or []:
                 name, val = item.get("type"), item.get("value")
                 if isinstance(val, str) and val.endswith("%"):
-                    try: val = float(val[:-1])
-                    except ValueError: pass
-                if name: stats[name] = val
+                    try:
+                        val = float(val[:-1])
+                    except ValueError:
+                        pass
+                if name:
+                    stats[name] = val
             out[tid] = stats
         return out
 
     def stats_equipe_saison(self, equipe_id: int, ligue_id: int, saison: int) -> Optional[Dict]:
-        """Statistiques d'une équipe sur une saison (forme, buts, cartons...)."""
         data = self._get("teams/statistics",
                          {"team": int(equipe_id), "league": int(ligue_id), "season": int(saison)},
                          TTL_LONG)
@@ -376,39 +336,26 @@ class ApiFootball:
         }
 
     def h2h(self, t1: int, t2: int, n: int = 5) -> List[Dict]:
-        """Derniers face-à-face entre deux équipes."""
         data = self._get("fixtures/headtohead", {"h2h": f"{t1}-{t2}", "last": n}, TTL_LONG)
         return (data.get("response") or [])
 
-    # ── Blessures / absences ──
     def blessures(self, fixture_id: int) -> List[Dict]:
-        """Joueurs absents pour un match (blessure, suspension)."""
         data = self._get("injuries", {"fixture": int(fixture_id)}, TTL_NORMAL)
         return (data.get("response") or [])
 
-    # ── Cotes ──
     def cotes(self, fixture_id: int) -> List[Dict]:
         data = self._get("odds", {"fixture": int(fixture_id)}, TTL_NORMAL)
         return (data.get("response") or [])
 
-    # ── Prédiction API-Football ──
     def prediction_api(self, fixture_id: int) -> Optional[Dict]:
-        """
-        Prédiction officielle d'API-Football.
-        Utilise son propre modèle (Poisson + historique + forme).
-        Utile à comparer avec le nôtre.
-        """
         data = self._get("predictions", {"fixture": int(fixture_id)}, TTL_NORMAL)
         resp = data.get("response") or []
         return resp[0] if resp else None
 
 
-# ══════════════════════════════════════════════════════════════
-# EXTRACTION ET FORMATAGE
-# ══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════ EXTRACTION ═══════════════════════════════════════
 
 def extraire_cotes_1n2(brut) -> Optional[Dict[str, float]]:
-    """Première cote 1N2 complète trouvée chez un bookmaker."""
     m = {"Home": "1", "Draw": "N", "Away": "2"}
     for e in brut or []:
         for bk in (e.get("bookmakers") or []):
@@ -418,31 +365,32 @@ def extraire_cotes_1n2(brut) -> Optional[Dict[str, float]]:
                 c = {}
                 for v in (bet.get("values") or []):
                     if v.get("value") in m:
-                        try: c[m[v["value"]]] = float(v["odd"])
-                        except (TypeError, ValueError): pass
+                        try:
+                            c[m[v["value"]]] = float(v["odd"])
+                        except (TypeError, ValueError):
+                            pass
                 if all(o in c and c[o] > 1.0 for o in ISSUES):
                     return c
     return None
 
 
 def extraire_blessures(brut, hid, aid) -> Dict:
-    """Sépare les blessures par équipe."""
     dom, ext = [], []
     for it in brut or []:
         if not isinstance(it, dict):
             continue
         tid = (it.get("team") or {}).get("id")
-        joueur = (it.get("player") or {}).get("name", "?")
-        raison = it.get("reason", "?")
-        type_ = it.get("type", "?")
-        ligne = {"joueur": joueur, "raison": raison, "type": type_}
-        if tid == hid: dom.append(ligne)
-        elif tid == aid: ext.append(ligne)
+        ligne = {"joueur": (it.get("player") or {}).get("name", "?"),
+                 "raison": it.get("reason", "?"),
+                 "type": it.get("type", "?")}
+        if tid == hid:
+            dom.append(ligne)
+        elif tid == aid:
+            ext.append(ligne)
     return {"dom": dom, "ext": ext}
 
 
 def matchs_termines(fx) -> List[Dict]:
-    """Extrait les matchs joués (FT/AET/PEN) d'une réponse API."""
     out = []
     for f in fx or []:
         fx0 = f.get("fixture") or {}
@@ -459,16 +407,63 @@ def matchs_termines(fx) -> List[Dict]:
     return out
 
 
-# ══════════════════════════════════════════════════════════════
-# ANALYSE COMPLÈTE D'UN MATCH
-# ══════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════ ANALYSE ═══════════════════════════════════════
+
+def _niveau_ecart(r: Dict) -> str:
+    P = r.get("modele")
+    if not P:
+        return "inconnu"
+    e = abs(P["ecart"])
+    if e >= 1.8: return "flagrant"
+    if e >= 1.0: return "net"
+    if e >= 0.4: return "léger"
+    return "équilibré"
+
+
+def _expliquer_match(r: Dict) -> str:
+    parts = []
+    P = r.get("modele")
+    m = r.get("marche")
+    bl = r.get("blessures", {})
+
+    if P:
+        e = P["ecart"]
+        fort = r["dom"] if e >= 0 else r["ext"]
+        if abs(e) >= 1.8:
+            parts.append(f"{fort} est nettement au-dessus : on attend environ {abs(e):.1f} but(s) de plus de son côté.")
+        elif abs(e) >= 1.0:
+            parts.append(f"{fort} a un avantage net ({abs(e):.1f} but d'écart).")
+        elif abs(e) >= 0.4:
+            parts.append(f"Léger avantage pour {fort}, rien de décisif.")
+        else:
+            parts.append("Les deux équipes se valent : match ouvert.")
+
+    if len(bl.get("dom", [])) > len(bl.get("ext", [])) + 1:
+        parts.append(f"{r['dom']} a {len(bl['dom'])} absent(s) déclaré(s) : cela peut peser.")
+    elif len(bl.get("ext", [])) > len(bl.get("dom", [])) + 1:
+        parts.append(f"{r['ext']} a {len(bl['ext'])} absent(s) déclaré(s) : cela peut peser.")
+
+    if m and P:
+        fav_modele = max(P["chances"], key=P["chances"].get)
+        fav_marche = max(m["p"], key=m["p"].get)
+        if fav_modele != fav_marche:
+            parts.append("Le modèle et le bookmaker ne désignent pas le même favori : désaccord à surveiller.")
+
+    sd = r.get("stats_dom")
+    if sd and sd.get("forme"):
+        v_d = sd["forme"][-5:].count("W")
+        if v_d >= 4:
+            parts.append(f"{r['dom']} est en grande forme ({v_d} victoires sur les 5 derniers).")
+        elif v_d <= 1:
+            parts.append(f"{r['dom']} traverse une mauvaise passe ({v_d} victoire sur les 5 derniers).")
+
+    if not parts:
+        parts.append("Peu d'informations disponibles pour ce match.")
+    return " ".join(parts)
+
 
 def analyser_match(api: ApiFootball, modele: ModeleButs,
                    fixture: Dict, methode_marge="shin") -> Dict:
-    """
-    Combine toutes les sources pour un match. Retourne une structure riche
-    que l'interface peut afficher simplement.
-    """
     fx = fixture.get("fixture") or {}
     t = fixture.get("teams") or {}
     lg = fixture.get("league") or {}
@@ -478,10 +473,8 @@ def analyser_match(api: ApiFootball, modele: ModeleButs,
     anom = (t.get("away") or {}).get("name", "?")
     fid = fx.get("id")
 
-    # 1. Prédiction du modèle interne
     pred_modele = modele.predire(hnom, anom)
 
-    # 2. Cotes + démarginalisation
     cotes_brutes = None
     marche = None
     try:
@@ -491,22 +484,19 @@ def analyser_match(api: ApiFootball, modele: ModeleButs,
     except Erreur:
         pass
 
-    # 3. Prédiction API-Football
     pred_api = None
     try:
         pred_api = api.prediction_api(fid)
     except Erreur:
         pass
 
-    # 4. Blessures
     blessures = {"dom": [], "ext": []}
     try:
         blessures = extraire_blessures(api.blessures(fid), hid, aid)
     except Erreur:
         pass
 
-    # 5. Stats de saison des deux équipes
-    stats_dom, stats_ext = None, None
+    stats_dom = stats_ext = None
     try:
         if hid and lg.get("id") and lg.get("season"):
             stats_dom = api.stats_equipe_saison(hid, lg["id"], lg["season"])
@@ -515,7 +505,6 @@ def analyser_match(api: ApiFootball, modele: ModeleButs,
     except Erreur:
         pass
 
-    # 6. H2H (dernières confrontations)
     h2h = []
     try:
         if hid and aid:
@@ -523,7 +512,6 @@ def analyser_match(api: ApiFootball, modele: ModeleButs,
     except Erreur:
         pass
 
-    # Construction du résultat
     res = {
         "fixture_id": fid,
         "heure": str(fx.get("date") or "")[11:16],
@@ -542,76 +530,7 @@ def analyser_match(api: ApiFootball, modele: ModeleButs,
         "stats_dom": stats_dom,
         "stats_ext": stats_ext,
         "h2h": h2h,
-        "explication": None,
-        "niveau_ecart": None,
     }
-
-    # Explication en français
     res["explication"] = _expliquer_match(res)
     res["niveau_ecart"] = _niveau_ecart(res)
-
     return res
-
-
-def _niveau_ecart(r: Dict) -> str:
-    """Classe le match selon l'écart de niveau."""
-    P = r.get("modele")
-    if not P:
-        return "inconnu"
-    e = abs(P["ecart"])
-    if e >= 1.8: return "flagrant"
-    if e >= 1.0: return "net"
-    if e >= 0.4: return "léger"
-    return "équilibré"
-
-
-def _expliquer_match(r: Dict) -> str:
-    """
-    Produit une phrase explicative. Combine modèle, blessures, forme.
-    Le ton : pédagogique, honnête, sans jargon.
-    """
-    parts = []
-    P = r.get("modele")
-    m = r.get("marche")
-    bl = r.get("blessures", {})
-
-    # Écart de niveau
-    if P:
-        e = P["ecart"]
-        fort = r["dom"] if e >= 0 else r["ext"]
-        if abs(e) >= 1.8:
-            parts.append(f"{fort} est nettement au-dessus : on attend environ {abs(e):.1f} but(s) de plus de son côté.")
-        elif abs(e) >= 1.0:
-            parts.append(f"{fort} a un avantage net ({abs(e):.1f} but d'écart).")
-        elif abs(e) >= 0.4:
-            parts.append(f"Léger avantage pour {fort}, rien de décisif.")
-        else:
-            parts.append("Les deux équipes se valent : match ouvert.")
-
-    # Blessures
-    if bl["dom"] and len(bl["dom"]) > len(bl["ext"]) + 1:
-        parts.append(f"{r['dom']} a {len(bl['dom'])} absent(s) déclaré(s) : peut peser sur le match.")
-    elif bl["ext"] and len(bl["ext"]) > len(bl["dom"]) + 1:
-        parts.append(f"{r['ext']} a {len(bl['ext'])} absent(s) déclaré(s) : peut peser sur le match.")
-
-    # Marché vs modèle
-    if m and P:
-        fav_modele = max(P["chances"], key=P["chances"].get)
-        fav_marche = max(m["p"], key=m["p"].get)
-        if fav_modele != fav_marche:
-            parts.append("Le modèle et le bookmaker ne désignent pas le même favori : désaccord à surveiller.")
-
-    # Forme (si disponible via stats)
-    sd, se = r.get("stats_dom"), r.get("stats_ext")
-    if sd and sd.get("forme"):
-        forme_d = sd["forme"][-5:]
-        v_d = forme_d.count("W")
-        if v_d >= 4:
-            parts.append(f"{r['dom']} est en grande forme ({v_d} victoires sur les 5 derniers matchs).")
-        elif v_d <= 1:
-            parts.append(f"{r['dom']} traverse une mauvaise passe ({v_d} victoire sur les 5 derniers).")
-
-    if not parts:
-        parts.append("Peu d'informations disponibles pour ce match.")
-
-    return " ".join(parts)
