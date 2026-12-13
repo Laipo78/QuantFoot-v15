@@ -1,7 +1,7 @@
 """
-QuantFoot v12 — interface.
-① Aujourd'hui · ② Vérification · ③ Comprendre · ④ Stratégie, H2H & risques
-Le H2H informe toujours ; il n'ajuste le modèle que si le toggle est actif.
+QuantFoot v13 — interface.
+① Aujourd'hui · ② Vérification · ③ Comprendre · ④ Stratégie, H2H, enjeu & risques
+L'enjeu est toujours affiché ; il n'ajuste le modèle que si le toggle est actif.
 """
 import math
 from datetime import date
@@ -12,7 +12,7 @@ import quantfoot as qf
 
 st.set_page_config(page_title="QuantFoot", page_icon="⚽", layout="wide")
 
-if not hasattr(qf, "METHODES") or not hasattr(qf, "analyse_h2h"):
+if not hasattr(qf, "METHODES") or not hasattr(qf, "analyse_enjeu"):
     st.error("**Moteur et interface désynchronisés.**")
     st.write("Fichier chargé :", getattr(qf, "__file__", "inconnu"))
     st.info("Pousse quantfoot.py et app.py dans le même commit, puis Reboot app.")
@@ -63,6 +63,11 @@ text-transform:uppercase;letter-spacing:.06em;margin-left:6px}
 .tend.flat{background:#f1f3f1;color:var(--discret)}
 .h2h-tag{font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:99px;margin-left:6px;
 background:var(--violetL);color:var(--violet)}
+.enj{display:inline-flex;align-items:center;gap:6px;font-size:.78rem;font-weight:700;
+padding:2px 9px;border-radius:99px;margin-left:6px;border:1px solid}
+.enj.haut{background:var(--rougeL);color:var(--rouge);border-color:#5a2420}
+.enj.moy{background:var(--ambreL);color:var(--ambre);border-color:#4a3a10}
+.enj.bas{background:#f1f3f1;color:var(--discret);border-color:var(--trait)}
 .ch{padding:6px 10px;border-radius:8px;text-align:center;font-size:.85rem;font-weight:600;border:1px solid}
 .ch.h{background:var(--vertL);border-color:#1c4a35;color:var(--vert)}
 .ch.n{background:var(--ambreL);border-color:#4a3a10;color:var(--ambre)}
@@ -88,6 +93,14 @@ try:
 except Exception:
     CLE = ""
 
+
+def badge_enjeu(e, nom):
+    if not e:
+        return f'<span class="enj bas">{nom} : enjeu ?</span>'
+    cls = "haut" if e["score"] >= 70 else "moy" if e["score"] >= 40 else "bas"
+    return f'<span class="enj {cls}">{nom} {e["score"]:.0f}/100 · {e["libelle"]}</span>'
+
+
 with st.sidebar:
     st.markdown('<div class="lat">Modèle de buts</div>', unsafe_allow_html=True)
     n_forme = st.slider("Matchs récents comptés", 4, 30, 12, 1)
@@ -95,13 +108,17 @@ with st.sidebar:
     prudence = st.slider("Prudence (petites équipes)", 1, 20, 6, 1)
     doute = st.checkbox("Tenir compte du doute", True)
 
-    st.markdown('<div class="lat">Confrontations directes</div>', unsafe_allow_html=True)
-    utiliser_h2h = st.checkbox("Intégrer le H2H au modèle", True,
-                               help="Le H2H est TOUJOURS affiché. Ce réglage contrôle seulement "
-                                    "s'il ajuste légèrement les probabilités.")
-    poids_h2h = st.slider("Poids du H2H", 0.0, 0.40, 0.15, 0.05,
-                          help="0.15 = effet faible. Les confrontations anciennes, avec d'autres "
-                               "effectifs, ne doivent pas peser autant que la forme récente.")
+    st.markdown('<div class="lat">Contexte du match</div>', unsafe_allow_html=True)
+    utiliser_h2h = st.checkbox("Intégrer le H2H au modèle", True)
+    poids_h2h = st.slider("Poids du H2H", 0.0, 0.40, 0.15, 0.05)
+    utiliser_enjeu = st.checkbox("Ajuster le modèle par l'enjeu", False,
+                                 help="Désactivé par défaut : l'effet de l'enjeu sur le score "
+                                      "n'est pas mesuré dans cette application. "
+                                      "L'enjeu reste TOUJOURS affiché et commenté.")
+    poids_enjeu = st.slider("Poids de l'enjeu", 0.0, 0.30, 0.10, 0.05,
+                            disabled=not utiliser_enjeu)
+    places_europe = st.number_input("Places européennes", 1, 10, 5, 1)
+    nb_relegues = st.number_input("Relégués", 1, 8, 3, 1)
 
     st.markdown('<div class="lat">Marché</div>', unsafe_allow_html=True)
     poids = st.slider("Poids du marché", 0, 100, 80, 5) / 100
@@ -113,8 +130,9 @@ with st.sidebar:
         st.session_state.tests = qf.verifications()
 
 st.markdown('<div class="marque">Quant<span>Foot</span></div>', unsafe_allow_html=True)
-st.markdown('<div class="sous">Qui va gagner, pourquoi, avec quelle stratégie, quel passé entre '
-            'les deux équipes, et quel risque de cartons.</div>', unsafe_allow_html=True)
+st.markdown('<div class="sous">Qui va gagner, pourquoi, avec quel enjeu, quelle stratégie, '
+            'quel passé entre les deux équipes, et quel risque de cartons.</div>',
+            unsafe_allow_html=True)
 
 if st.session_state.tests:
     T = st.session_state.tests
@@ -125,7 +143,7 @@ if st.session_state.tests:
         st.dataframe(T, use_container_width=True, hide_index=True)
 
 tab1, tab2, tab3, tab4 = st.tabs(["① Aujourd'hui", "② Vérification", "③ Comprendre",
-                                  "④ Stratégie, H2H & risques"])
+                                  "④ Stratégie, H2H, enjeu & risques"])
 
 # ══════════════ ① ══════════════
 with tab1:
@@ -171,25 +189,27 @@ with tab1:
     if st.button(f"Analyser les {len(filtres)} matchs", use_container_width=True):
         api = st.session_state.get("_api") or qf.ApiFootball(CLE)
         modele = qf.ModeleButs(prudence, avantage, n_forme, doute)
-        ligues_vues, bar, txt = set(), st.progress(0), st.empty()
+        ligues_vues, classements, bar, txt = set(), {}, st.progress(0), st.empty()
         for i, m in enumerate(filtres):
             lg = m.get("league") or {}
-            if lg.get("id") and lg.get("season"):
-                k = (lg["id"], lg["season"])
-                if k not in ligues_vues:
-                    ligues_vues.add(k)
-                    try:
-                        txt.text(f"Historique : {lg.get('name')}…")
-                        for mx in qf.matchs_termines_depuis_api(api.saison(lg["id"], lg["season"])):
-                            modele.enregistrer(mx["dom"], mx["ext"], mx["bd"], mx["be"], mx["date"])
-                    except qf.Erreur:
-                        pass
+            k = (lg.get("id"), lg.get("season"))
+            if lg.get("id") and lg.get("season") and k not in ligues_vues:
+                ligues_vues.add(k)
+                try:
+                    txt.text(f"Historique : {lg.get('name')}…")
+                    for mx in qf.matchs_termines_depuis_api(api.saison(*k)):
+                        modele.enregistrer(mx["dom"], mx["ext"], mx["bd"], mx["be"], mx["date"])
+                    txt.text(f"Classement : {lg.get('name')}…")
+                    classements[k] = api.classement(*k)
+                except qf.Erreur:
+                    classements[k] = None
             bar.progress((i + 1) / max(len(filtres), 1))
         txt.empty()
         analyses = {}
         for i, m in enumerate(filtres):
             fx = m.get("fixture") or {}
             t = m.get("teams") or {}
+            lg = m.get("league") or {}
             fid = fx.get("id")
             if fid is None:
                 continue
@@ -211,10 +231,12 @@ with tab1:
                 ouverture=cotes, cloture=cotes, cotes_brutes=cotes,
                 date_match=str(fx.get("date") or "")[:10], methode=methode, poids=poids,
                 h2h_brut=h2h_brut, hid=hid, aid=aid,
-                utiliser_h2h=utiliser_h2h, poids_h2h=poids_h2h)
-            a["_meta"] = {"hid": hid, "aid": aid,
-                          "lid": (m.get("league") or {}).get("id"),
-                          "sea": (m.get("league") or {}).get("season")}
+                utiliser_h2h=utiliser_h2h, poids_h2h=poids_h2h,
+                classement_brut=classements.get((lg.get("id"), lg.get("season"))),
+                type_ligue=lg.get("type", "League"),
+                utiliser_enjeu=utiliser_enjeu, poids_enjeu=poids_enjeu,
+                places_europe=int(places_europe), nb_relegues=int(nb_relegues))
+            a["_meta"] = {"hid": hid, "aid": aid, "lid": lg.get("id"), "sea": lg.get("season")}
             analyses[fid] = a
             bar.progress((i + 1) / max(len(filtres), 1))
         bar.empty()
@@ -239,26 +261,25 @@ with tab1:
         if not a:
             continue
         niv_label, niv_cls = qf.niveau_ecart(a["modele"])
-        pd_, pe_ = a.get("progression_dom"), a.get("progression_ext")
-        hh = a.get("h2h")
         tags = ""
-        if pd_:
-            tags += f'<span class="tend {pd_["classe"]}">{hnom} {pd_["tendance"]}</span>'
-        if pe_:
-            tags += f'<span class="tend {pe_["classe"]}">{anom} {pe_["tendance"]}</span>'
+        tags += badge_enjeu(a.get("enjeu_dom"), hnom)
+        tags += badge_enjeu(a.get("enjeu_ext"), anom)
+        hh = a.get("h2h")
         if hh and hh.get("bete_noire"):
             qui = hnom if hh["bete_noire"]["cote"] == "dom" else anom
             tags += f'<span class="h2h-tag">bête noire : {qui}</span>'
-        elif hh:
-            tags += f'<span class="h2h-tag">H2H {hh["vict_dom"]}-{hh["nuls"]}-{hh["vict_ext"]}</span>'
+        pd_, pe_ = a.get("progression_dom"), a.get("progression_ext")
+        if pd_ and pd_["classe"] != "flat":
+            tags += f'<span class="tend {pd_["classe"]}">{hnom} {pd_["tendance"]}</span>'
+        if pe_ and pe_["classe"] != "flat":
+            tags += f'<span class="tend {pe_["classe"]}">{anom} {pe_["tendance"]}</span>'
 
         st.markdown(f'<div class="match-card">'
                     f'<div style="font-size:1.05rem;font-weight:700">{hnom} — {anom}'
                     f'<span class="niveau-tag {niv_cls}">{niv_label}</span></div>'
                     f'<div style="color:var(--discret);font-size:.8rem;margin:3px 0 6px">'
                     f'{heure} · {lg.get("country", "")} · {lg.get("name", "")}</div>'
-                    f'<div>{tags or "<span class=\"tend flat\">historique insuffisant</span>"}</div>'
-                    f'</div>', unsafe_allow_html=True)
+                    f'<div>{tags}</div></div>', unsafe_allow_html=True)
 
         if not a.get("modele"):
             st.caption(a.get("motif", "Impossible d'analyser ce match."))
@@ -279,13 +300,23 @@ with tab1:
             d2.metric("Écart", f"{P['ecart']:+.2f}")
             d3.metric("Plus de 2,5", f"{100*P['plus_2_5']:.0f} %")
             d4.metric("Confiance", f"{100*a['confiance']:.0f} %")
+            ed, ee = a.get("enjeu_dom"), a.get("enjeu_ext")
+            if ed or ee:
+                st.markdown("**Importance du match**")
+                for nom, e in ((hnom, ed), (anom, ee)):
+                    if e:
+                        st.caption(f"{nom} : {e['score']:.0f}/100 — {e['libelle']} "
+                                   f"({e['position']}ᵉ, {e['points']} pts, {e['matchs_restants']} matchs restants). "
+                                   f"Détail : maintien {e['detail']['maintien']:.0f} · "
+                                   f"titre {e['detail']['titre']:.0f} · Europe {e['detail']['europe']:.0f}")
+                    else:
+                        st.caption(f"{nom} : classement indisponible.")
+                if a.get("delta_enjeu"):
+                    st.caption(f"Effet enjeu appliqué au modèle : {a['delta_enjeu']:+.2f}.")
             if hh:
-                st.markdown(f"**Confrontations directes ({hh['n']})** : "
-                            f"{hh['vict_dom']} v. {hnom} · {hh['nuls']} nuls · {hh['vict_ext']} v. {anom} · "
-                            f"buts {hh['buts_dom_par_match']} – {hh['buts_ext_par_match']} par match · "
+                st.markdown(f"**Confrontations directes ({hh['n']})** : {hh['vict_dom']}–{hh['nuls']}–{hh['vict_ext']} "
+                            f"· buts {hh['buts_dom_par_match']}–{hh['buts_ext_par_match']} par match · "
                             f"âge moyen {hh['age_moyen_ans']} ans")
-                if a.get("delta_h2h"):
-                    st.caption(f"Effet appliqué au modèle : {a['delta_h2h']:+.2f} (poids {poids_h2h}).")
             if a.get("marche"):
                 mk = a["marche"]
                 st.markdown(f"**Marché** : {100*mk['p']['1']:.0f} / {100*mk['p']['N']:.0f} / "
@@ -294,10 +325,9 @@ with tab1:
 # ══════════════ ② ══════════════
 with tab2:
     st.markdown("### Le modèle a-t-il déjà fait ses preuves ?")
-    st.markdown('<div class="enc p"><b>Règle unique.</b> Pour prédire un match, le modèle ne connaît que '
-                'les matchs joués avant lui. Le H2H y est désactivé pendant la vérification : les '
-                'confrontations directes font déjà partie de l\'historique et seraient comptées deux fois.</div>',
-                unsafe_allow_html=True)
+    st.markdown('<div class="enc p"><b>Règle unique.</b> Pour prédire un match, le modèle ne connaît que les '
+                'matchs joués avant lui. H2H et enjeu y sont désactivés : ils feraient double emploi avec '
+                'l\'historique déjà chargé.</div>', unsafe_allow_html=True)
     c1, c2 = st.columns(2)
     with c1:
         code = st.selectbox("Championnat", list(qf.LIGUES_HISTORIQUE),
@@ -345,23 +375,24 @@ with tab2:
 
 # ══════════════ ③ ══════════════
 with tab3:
-    st.markdown("### Huit idées, dans l'ordre")
+    st.markdown("### Neuf idées, dans l'ordre")
     for cls, txt in [
         ("", "<b>1 · Une cote contient une commission.</b> 2,00 / 3,50 / 4,00 donnent 103,6 %. Les 3,6 % en trop sont la part du bookmaker."),
         ("", "<b>2 · Le mouvement se mesure en proportion.</b> Le logarithme du rapport rend comparables tous les changements de conviction."),
         ("a", "<b>3 · Ouverture et clôture ne sont pas le même adversaire.</b> Battre l'ouverture est fréquent ; battre la clôture est rare."),
         ("p", f"<b>4 · Le marché est un capteur, pas une cible.</b> La combinaison lui donne {100*poids:.0f} % du poids."),
         ("r", "<b>5 · Le désaccord est un diagnostic, pas une occasion.</b> L'écart mesure ton ignorance, pas ton avantage."),
-        ("v", "<b>6 · Le passé entre deux équipes est une information, pas une loi.</b> Une bête noire existe parfois, mais les effectifs changent : le H2H est pondéré par sa fraîcheur et son effet reste faible."),
-        ("a", "<b>7 · Le mouvement dit qu'il y a information, pas laquelle.</b> Les cotes seules ne discriminent pas la cause."),
-        ("r", "<b>8 · Tu ne peux pas devancer le mouvement.</b> Quand tu l'observes, l'information est déjà dans le prix."),
+        ("v", "<b>6 · Le passé entre deux équipes est une information, pas une loi.</b> Pondéré par sa fraîcheur, effet faible."),
+        ("c", "<b>7 · L'enjeu motive, mais ne se mesure pas ici.</b> Une équipe qui joue sa saison n'aborde pas le match comme une équipe sans objectif. Le score d'enjeu décrit cette situation ; son effet sur le score reste un choix, désactivé par défaut."),
+        ("a", "<b>8 · Le mouvement dit qu'il y a information, pas laquelle.</b> Les cotes seules ne discriminent pas la cause."),
+        ("r", "<b>9 · Tu ne peux pas devancer le mouvement.</b> Quand tu l'observes, l'information est déjà dans le prix."),
         ("", "<b>Aucune mise n'est calculée ici.</b> L'application décrit et mesure ; elle ne recommande aucun pari."),
     ]:
         st.markdown(f'<div class="enc {cls}">{txt}</div>', unsafe_allow_html=True)
 
 # ══════════════ ④ ══════════════
 with tab4:
-    st.markdown("### Stratégie, confrontations, cartons, progression")
+    st.markdown("### Stratégie, confrontations, enjeu, cartons, progression")
     analyses = st.session_state.analyses or {}
     opts = {str(fid): f"{a['dom']} — {a['ext']}" for fid, a in analyses.items() if a.get("modele")}
     if not opts:
@@ -370,6 +401,29 @@ with tab4:
     sel = st.selectbox("Match", list(opts), format_func=lambda k: opts[k])
     a = analyses[int(sel)]
     meta = a.get("_meta") or {}
+
+    st.markdown("#### 🎯 Importance du match pour chaque équipe")
+    ed, ee = a.get("enjeu_dom"), a.get("enjeu_ext")
+    if ed or ee:
+        c1, c2 = st.columns(2)
+        for col, nom, e in ((c1, a["dom"], ed), (c2, a["ext"], ee)):
+            with col:
+                if e:
+                    col.metric(nom, f"{e['score']:.0f}/100", help=e["libelle"])
+                    col.caption(f"{e['libelle']} · {e['position']}ᵉ avec {e['points']} pts · "
+                                f"{e['matchs_restants']} matchs restants")
+                    col.caption(f"Maintien {e['detail']['maintien']:.0f} · Titre {e['detail']['titre']:.0f} · "
+                                f"Europe {e['detail']['europe']:.0f}")
+                else:
+                    col.info(f"Classement indisponible pour {nom}.")
+        st.markdown(f'<div class="enc c">{qf.phrase_enjeu(a["dom"], a["ext"], ed, ee) or "Enjeu non calculable."}</div>',
+                    unsafe_allow_html=True)
+        if utiliser_enjeu:
+            st.caption(f"Effet appliqué au modèle : {a.get('delta_enjeu', 0):+.2f} (poids {poids_enjeu}).")
+        else:
+            st.caption("Effet sur le modèle désactivé : l'enjeu est affiché à titre d'information.")
+    else:
+        st.info("Classement indisponible pour cette compétition.")
 
     st.markdown("#### 📈 Progression (gratuit)")
     c1, c2 = st.columns(2)
@@ -387,26 +441,13 @@ with tab4:
     hh = a.get("h2h")
     if hh:
         st.markdown(f'<div class="enc p"><b>{hh["vict_dom"]} – {hh["nuls"]} – {hh["vict_ext"]}</b> '
-                    f'({hh["n"]} confrontations, du point de vue de {a["dom"]}). '
-                    f'Buts moyens : {hh["buts_dom_par_match"]} – {hh["buts_ext_par_match"]}. '
-                    f'Âge moyen : {hh["age_moyen_ans"]} ans.</div>', unsafe_allow_html=True)
-        if hh["bete_noire"]:
-            qui = a["dom"] if hh["bete_noire"]["cote"] == "dom" else a["ext"]
-            st.markdown(f'<div class="enc a"><b>Bête noire :</b> {qui} a gagné '
-                        f'{hh["bete_noire"]["taux"]:.0f} % de ces duels.</div>', unsafe_allow_html=True)
-        if hh["souvent_serres"]:
-            st.markdown('<div class="enc">Ces duels sont souvent serrés : peu de gros écarts historiques.</div>',
-                        unsafe_allow_html=True)
-        st.markdown("**Dernières confrontations**")
+                    f'({hh["n"]} confrontations). Buts moyens {hh["buts_dom_par_match"]} – '
+                    f'{hh["buts_ext_par_match"]}. Âge moyen {hh["age_moyen_ans"]} ans.</div>',
+                    unsafe_allow_html=True)
         for d in hh["derniers"]:
             st.caption(f"{d['date']} · {a['dom']} {d['score']} {a['ext']}")
-        if a.get("delta_h2h"):
-            st.caption(f"Effet appliqué au modèle : {a['delta_h2h']:+.2f} sur les log-lambdas "
-                       f"(poids {poids_h2h}, régularisé par le nombre de confrontations).")
-        else:
-            st.caption("Aucun effet appliqué : toggle désactivé, poids nul, ou trop peu de confrontations.")
     else:
-        st.info("Aucune confrontation directe trouvée entre ces deux équipes.")
+        st.info("Aucune confrontation directe trouvée.")
 
     appr = (st.session_state.approfondi or {}).get(int(sel))
     if st.button("Charger stratégie & cartons (2 appels API)", type="primary"):
@@ -417,9 +458,8 @@ with tab4:
                                          meta.get("lid"), meta.get("sea"),
                                          utiliser_h2h=utiliser_h2h, poids_h2h=poids_h2h)
             st.session_state.approfondi = {**(st.session_state.approfondi or {}), int(sel): appr}
-
     if appr:
-        st.markdown("#### 🎯 Type de stratégie")
+        st.markdown("#### 🎭 Type de stratégie")
         c1, c2 = st.columns(2)
         for col, nom, pf in ((c1, a["dom"], appr["profil_dom"]), (c2, a["ext"], appr["profil_ext"])):
             with col:
