@@ -1,18 +1,15 @@
 """
-QuantFoot v15 — moteur complet + diagnostic approfondi.
+QuantFoot v15.1 — moteur complet + diagnostic approfondi + perf par niveau RESTAURÉE.
 
-AJOUTS v15 :
-  diagnostic_match()      : pour un match, 6 analyses individuelles
-    - cohérence interne (contradictions texte vs chiffres)
-    - asymétrie d'information (variable dominante expliquant l'écart modèle/marché)
-    - sensibilité aux paramètres (variations si on change H2H, enjeu, poids marché, terrain)
-    - risque de fragilité (matchs où le pronostic est peu fiable)
-    - scénario probable (profil du match au-delà du 1/N/2)
-    - valeur conditionnelle (issue sur laquelle porte l'écart)
-  diagnostic_global()     : pour l'ensemble des matchs
-    - clustering par profil (favori net, équilibré, désaccord, données insuffisantes)
-    - contexte saison (cohérence des enjeux avec la position)
+RESTAURATIONS v15.1 (perdues en v15) :
+  ModeleButs.adversaires        : trace l'adversaire de chaque match (nécessaire aux perf par niveau)
+  tier_of / performance_par_niveau / phrase_performance
+  table_classement / rang_par_nom / moyenne_pts_classement
+  analyser_match : perf_dom, perf_ext, tier_adv_dom, tier_adv_ext, _rang, _n_eq, _moy_pts
+  phrase_match : intègre phrase_performance
+  verifications : tests coach, perf, tiers, adversaires rétablis (55 tests)
 
+CONSERVÉ v15 : diagnostic_match (6 analyses), diagnostic_global (clustering + contexte saison).
 CONTRAT v10.1-v14 CONSERVÉ. Aucune recommandation de mise. Aucune valeur inventée.
 """
 from __future__ import annotations
@@ -172,6 +169,52 @@ def fusionner(modele, marche, w):
     return {o:p[o]/tot for o in ISSUES}
 
 
+# ═══════════════════════════ BILANS & TIERS ═══════════════════════════
+
+def bilan_matchs(matchs):
+    if not matchs: return None
+    n = len(matchs)
+    v = sum(1 for bm,bp in matchs if bm > bp)
+    nu = sum(1 for bm,bp in matchs if bm == bp)
+    pts = 3*v + nu
+    return {"n":n,"victoires":v,"nuls":nu,"defaites":n-v-nu,
+            "taux_victoire":round(100*v/n,1),"pts_par_match":round(pts/n,2),
+            "gf_par_match":round(sum(bm for bm,_ in matchs)/n,2),
+            "ga_par_match":round(sum(bp for _,bp in matchs)/n,2)}
+
+def tier_of(rank, n):
+    if not rank or not n: return None
+    if rank <= n/3: return "haut"
+    if rank > 2*n/3: return "bas"
+    return "milieu"
+
+def performance_par_niveau(adversaires, historique, rang_par_nom, n_equipes):
+    out = {t: None for t in TIERS}
+    if not adversaires or not historique or not rang_par_nom or not n_equipes: return out
+    buckets = {t: [] for t in TIERS}
+    for adv, score in zip(adversaires, historique):
+        t = tier_of(rang_par_nom.get(adv), n_equipes)
+        if t: buckets[t].append(score)
+    for t in TIERS: out[t] = bilan_matchs(buckets[t])
+    return out
+
+def phrase_performance(nom, perf, tier_adversaire):
+    if not perf or not any(perf.values()):
+        return f"Pas assez de matchs classés pour juger {nom} par niveau d'adversaire."
+    parts = []
+    for t in TIERS:
+        b = perf[t]
+        if b and b["n"] >= 2:
+            parts.append(f"{b['taux_victoire']:.0f} % de victoires contre {TIERS_FR[t]} ({b['n']} matchs)")
+    if not parts: return f"Pas assez de matchs classés pour juger {nom}."
+    base = f"{nom} : " + ", ".join(parts) + "."
+    if tier_adversaire and perf.get(tier_adversaire):
+        b = perf[tier_adversaire]
+        base += (f" L'adversaire du jour est dans {TIERS_FR[tier_adversaire]} : {b['taux_victoire']:.0f} % de "
+                 f"victoires et {b['pts_par_match']:.1f} pts/match historiques contre ce niveau.")
+    return base
+
+
 # ═══════════════════════════ MODÈLE ═══════════════════════════
 
 @dataclass
@@ -244,7 +287,7 @@ def niveau_ecart(P):
     return ("équilibré","niv-equilibre")
 
 
-# ═══════════════════════════ ENJEU ═══════════════════════════
+# ═══════════════════════════ CLASSEMENT & ENJEU ═══════════════════════════
 
 def _aplatir_classement(brut):
     table = []
@@ -253,6 +296,17 @@ def _aplatir_classement(brut):
             for e in g or []: table.append(e)
     table.sort(key=lambda e: e.get("rank") or 999)
     return table
+
+def table_classement(brut): return _aplatir_classement(brut)
+
+def rang_par_nom(table):
+    return {(e.get("team") or {}).get("name"): e.get("rank")
+            for e in table or [] if (e.get("team") or {}).get("name")}
+
+def moyenne_pts_classement(table):
+    tp = sum(e.get("points") or 0 for e in table or [])
+    tm = sum(((e.get("all") or {}).get("played")) or 0 for e in table or [])
+    return (tp/tm) if tm else MOYENNE_LIGUE
 
 def analyse_enjeu(brut, team_id, type_ligue="League", places_europe=5, nb_relegues=3):
     table = _aplatir_classement(brut)
@@ -382,7 +436,7 @@ def phrase_h2h(dom, ext, h):
     return " ".join(p)
 
 
-# ═══════════════════════════ PROGRESSION / STRATÉGIE / CARTONS ═══════════════════════════
+# ═══════════════════════════ PROGRESSION / STRATÉGIE / CARTONS / FATIGUE ═══════════════════════════
 
 def progression_equipe(historique, n=5):
     h = list(historique)
@@ -394,17 +448,6 @@ def progression_equipe(historique, n=5):
     elif delta < -0.4: tend, cls = "en recul", "down"
     else: tend, cls = "stable", "flat"
     return {"recent":r,"precedent":p,"delta_pts":round(delta,2),"tendance":tend,"classe":cls,"n":n}
-
-def bilan_matchs(matchs):
-    if not matchs: return None
-    n = len(matchs)
-    v = sum(1 for bm,bp in matchs if bm > bp)
-    nu = sum(1 for bm,bp in matchs if bm == bp)
-    pts = 3*v + nu
-    return {"n":n,"victoires":v,"nuls":nu,"defaites":n-v-nu,
-            "taux_victoire":round(100*v/n,1),"pts_par_match":round(pts/n,2),
-            "gf_par_match":round(sum(bm for bm,_ in matchs)/n,2),
-            "ga_par_match":round(sum(bp for _,bp in matchs)/n,2)}
 
 def stats_equipe_complete(api, team_id, league_id, season):
     if not (team_id and league_id and season): return None
@@ -475,7 +518,8 @@ def calculer_fatigue(dates_matchs, date_ref, dv=5, fen=21):
             "derniers_matchs_jours":sorted(jours)[:5]}
 
 def charger_approfondi(api, modele, dom, ext, hid, aid, lid, sea,
-                       date_ref=None, moyenne_pts=1.35, utiliser_h2h=True, poids_h2h=POIDS_H2H_DEFAUT):
+                       date_ref=None, moyenne_pts=MOYENNE_LIGUE,
+                       utiliser_h2h=True, poids_h2h=POIDS_H2H_DEFAUT):
     sd = stats_equipe_complete(api, hid, lid, sea)
     se = stats_equipe_complete(api, aid, lid, sea)
     pd, pe = profil_structural(sd), profil_structural(se)
@@ -490,6 +534,57 @@ def charger_approfondi(api, modele, dom, ext, hid, aid, lid, sea,
             "h2h":analyse_h2h(h2h_brut,hid,aid,date_ref),
             "coach_dom":stats_coach(api,hid,dom,date_ref,moyenne_pts),
             "coach_ext":stats_coach(api,aid,ext,date_ref,moyenne_pts)}
+
+
+# ═══════════════════════════ COACHS ═══════════════════════════
+
+def indice_coach(bilan, moyenne_pts_ligue, k=COACH_K_PRUDENCE):
+    if not bilan or not bilan["n"]: return None
+    reg = (bilan["pts_par_match"]*bilan["n"] + moyenne_pts_ligue*k) / (bilan["n"] + k)
+    return round(max(0.0, min(100.0, 100.0*reg/3.0)), 1)
+
+def stats_coach(api, team_id, team_nom, date_ref, moyenne_pts_ligue):
+    if not team_id: return None
+    try: cs = api._get("coachs",{"team":int(team_id)},TTL_LONG).get("response") or []
+    except Erreur: return None
+    if not cs: return None
+    c = cs[0]; debut = None
+    for car in (c.get("career") or []):
+        if (car.get("team") or {}).get("id") == team_id: debut = car.get("start"); break
+    ref = None
+    try: ref = datetime.fromisoformat(str(date_ref)[:10])
+    except (TypeError,ValueError): ref = datetime.now()
+    if debut:
+        try: from_date = datetime.fromisoformat(str(debut)[:10]).date().isoformat()
+        except (TypeError,ValueError): from_date = (ref-timedelta(days=365)).date().isoformat()
+    else: from_date = (ref-timedelta(days=365)).date().isoformat()
+    to_date = ref.date().isoformat()
+    try:
+        fx = api._get("fixtures",{"team":int(team_id),"from":from_date,"to":to_date,"status":"FT"},TTL_LONG).get("response",[]) or []
+    except Erreur: fx = []
+    oriented = []
+    for m in fx:
+        t = m.get("teams") or {}; g = m.get("goals") or {}
+        hn = (t.get("home") or {}).get("name"); an = (t.get("away") or {}).get("name")
+        gh, ga = g.get("home"), g.get("away")
+        if gh is None or ga is None: continue
+        if hn == team_nom: oriented.append((gh, ga))
+        elif an == team_nom: oriented.append((ga, gh))
+    bilan = bilan_matchs(oriented)
+    trophees = 0
+    try: trophees = len(api._get("trophies",{"coach":c.get("id")},TTL_LONG).get("response") or [])
+    except Erreur: trophees = 0
+    return {"nom":c.get("name","?"),"nationalite":c.get("nationality","?"),"arrivee":debut,
+            "depuis_ans":round((ref-datetime.fromisoformat(from_date)).days/365.25,1) if from_date else None,
+            "bilan":bilan,"indice":indice_coach(bilan,moyenne_pts_ligue) if bilan else None,"trophees":trophees}
+
+def phrase_coach(nom_equipe, c):
+    if not c: return f"Entraîneur de {nom_equipe} : données indisponibles."
+    b = c.get("bilan")
+    if not b: return f"{c['nom']} dirige {nom_equipe}, mais aucun match terminé trouvé depuis son arrivée."
+    return (f"{c['nom']} ({c['nationalite']}) est en poste depuis {c['depuis_ans']} an(s) : "
+            f"{b['victoires']} v / {b['nuls']} n / {b['defaites']} d, soit {b['pts_par_match']:.2f} pts/match. "
+            f"Indice régularisé : {c['indice']:.0f}/100. {c['trophees']} trophée(s) en carrière.")
 
 
 # ═══════════════════════════ TRADING ═══════════════════════════
@@ -668,20 +763,33 @@ def analyser_match(modele, dom, ext, ouverture=None, cloture=None, cotes_brutes=
            "fusion":None,"desaccord":None,"max_desaccord":None,"diverge":False,"signal":"aucun",
            "affiche":None,"confiance":None,"favori":None,"opportunites":[],"signaux_trading":[],
            "fatigue":None,"progression_dom":None,"progression_ext":None,"h2h":None,"delta_h2h":0.0,
-           "enjeu_dom":None,"enjeu_ext":None,"delta_enjeu":0.0}
+           "enjeu_dom":None,"enjeu_ext":None,"delta_enjeu":0.0,
+           "perf_dom":None,"perf_ext":None,"tier_adv_dom":None,"tier_adv_ext":None,
+           "_rang":None,"_n_eq":0,"_moy_pts":MOYENNE_LIGUE}
     if P_base is None:
         out["motif"] = "historique insuffisant pour au moins une équipe"; return out
-    h = analyse_h2h(h2h_brut or [], hid, aid, date_match)
-    out["h2h"] = h
+
+    table = table_classement(classement_brut)
+    rang = rang_par_nom(table); n_eq = len(table); moy_pts = moyenne_pts_classement(table)
+    out["_rang"], out["_n_eq"], out["_moy_pts"] = rang, n_eq, moy_pts
+
+    h = analyse_h2h(h2h_brut or [], hid, aid, date_match); out["h2h"] = h
     d_h2h = correctif_h2h(h, poids_h2h) if (utiliser_h2h and h) else 0.0
     ed = analyse_enjeu(classement_brut, hid, type_ligue, places_europe, nb_relegues) if hid else None
     ee = analyse_enjeu(classement_brut, aid, type_ligue, places_europe, nb_relegues) if aid else None
     out["enjeu_dom"], out["enjeu_ext"] = ed, ee
     d_enj = correctif_enjeu(ed, ee, poids_enjeu) if utiliser_enjeu else 0.0
     out["delta_h2h"], out["delta_enjeu"] = d_h2h, d_enj
+
+    out["perf_dom"] = performance_par_niveau(modele.adversaires.get(dom,[]), modele.hist.get(dom,[]), rang, n_eq)
+    out["perf_ext"] = performance_par_niveau(modele.adversaires.get(ext,[]), modele.hist.get(ext,[]), rang, n_eq)
+    out["tier_adv_dom"] = tier_of(rang.get(ext), n_eq)
+    out["tier_adv_ext"] = tier_of(rang.get(dom), n_eq)
+
     delta = d_h2h + d_enj
     P = modele.predire(dom, ext, delta) if delta else P_base
     out["modele"] = P
+
     O = demarger(ouverture, methode) if ouverture else None
     C = demarger(cloture, methode) if cloture else None
     out["ouverture"], out["cloture"] = O, C; out["marche"] = C or O
@@ -709,186 +817,109 @@ def analyser_match(modele, dom, ext, ouverture=None, cloture=None, cotes_brutes=
 
 def diagnostic_match(a, dom, ext, modele, utiliser_h2h=True, poids_h2h=0.15,
                      utiliser_enjeu=False, poids_enjeu=0.10, methode="shin", poids=0.80) -> Dict:
-    """
-    Pour un match, 6 analyses individuelles :
-    - coherence : contradictions texte vs chiffres
-    - asymetrie : variable dominante expliquant l'écart modèle/marché
-    - sensibilite : variations si on change les paramètres
-    - risque : niveau de fragilité du pronostic
-    - scenario_profil : description du déroulement probable
-    - valeur_conditionnelle : issue sur laquelle porte l'écart
-    """
     if not a.get("modele"): return {"erreur": "pronostic indisponible"}
-
-    # 1. Cohérence interne
     coherence = {"contradictions": [], "statut": "cohérent"}
-    P = a["modele"]
-    ecart = abs(P["ecart"])
+    P = a["modele"]; ecart = abs(P["ecart"])
     if ecart >= 1.0 and a["confiance"] < 0.55:
-        coherence["contradictions"].append(
-            f"Écart de buts élevé ({ecart:.2f}) mais confiance faible ({100*a['confiance']:.0f} %)")
+        coherence["contradictions"].append(f"Écart de buts élevé ({ecart:.2f}) mais confiance faible ({100*a['confiance']:.0f} %)")
         coherence["statut"] = "tension"
     if a.get("diverge") and a["max_desaccord"] >= 0.15:
-        coherence["contradictions"].append(
-            f"Désaccord modèle/marché important ({100*a['max_desaccord']:.0f} points) : "
-            "le modèle ignore probablement une information")
+        coherence["contradictions"].append(f"Désaccord modèle/marché important ({100*a['max_desaccord']:.0f} points)")
         coherence["statut"] = "divergence marquée"
 
-    # 2. Asymétrie d'information
     asymetrie = {"variable_dominante": None, "explication": ""}
     if a.get("desaccord"):
-        res = a["desaccord"]
-        issue_max = max(res, key=lambda o: abs(res[o]))
-        ecart_max = abs(res[issue_max])
+        res = a["desaccord"]; issue_max = max(res, key=lambda o: abs(res[o])); ecart_max = abs(res[issue_max])
         if ecart_max >= 0.05:
-            # Identifier la variable qui contribue le plus
             contributions = []
-            if a.get("delta_h2h") and abs(a["delta_h2h"]) > 0.05:
-                contributions.append(("H2H", abs(a["delta_h2h"])))
-            if a.get("delta_enjeu") and abs(a["delta_enjeu"]) > 0.05:
-                contributions.append(("enjeu", abs(a["delta_enjeu"])))
-            if a.get("progression_dom") and a["progression_dom"]["classe"] != "flat":
-                contributions.append(("forme récente", 0.08))
+            if a.get("delta_h2h") and abs(a["delta_h2h"]) > 0.05: contributions.append(("H2H", abs(a["delta_h2h"])))
+            if a.get("delta_enjeu") and abs(a["delta_enjeu"]) > 0.05: contributions.append(("enjeu", abs(a["delta_enjeu"])))
+            if a.get("progression_dom") and a["progression_dom"]["classe"] != "flat": contributions.append(("forme récente", 0.08))
             if contributions:
-                dom_var = max(contributions, key=lambda x: x[1])
-                asymetrie["variable_dominante"] = dom_var[0]
+                dv = max(contributions, key=lambda x: x[1])
+                asymetrie["variable_dominante"] = dv[0]
                 asymetrie["explication"] = (f"L'écart de {100*ecart_max:.0f} points sur l'issue {issue_max} "
-                                            f"est principalement porté par {dom_var[0]}.")
+                                            f"est principalement porté par {dv[0]}.")
             else:
                 asymetrie["explication"] = (f"L'écart de {100*ecart_max:.0f} points sur l'issue {issue_max} "
                                             f"ne s'explique pas par H2H, enjeu ou forme.")
 
-    # 3. Sensibilité aux paramètres
     sensibilite = {"variations": []}
     P_base = a["modele_sans_correctifs"]
     if P_base:
         p_base = P_base["chances"][a["favori"]]
-        # Variation 1 : H2H désactivé
         if a.get("delta_h2h") and abs(a["delta_h2h"]) > 0.01:
-            p_sans_h2h = P_base["chances"][a["favori"]]
-            diff = p_sans_h2h - p_base
-            if abs(diff) > 0.02:
-                sensibilite["variations"].append(
-                    f"Sans H2H : {100*diff:+.1f} points sur {a['favori']}")
-        # Variation 2 : poids marché à 50%
+            diff = p_base - a["modele"]["chances"][a["favori"]]
+            if abs(diff) > 0.02: sensibilite["variations"].append(f"Sans H2H : {100*diff:+.1f} points sur {a['favori']}")
         if a.get("marche"):
             p_50 = fusionner(P_base["chances"], a["marche"]["p"], 0.5)
-            diff_50 = p_50[a["favori"]] - a["affiche"][a["favori"]]
-            if abs(diff_50) > 0.02:
-                sensibilite["variations"].append(
-                    f"Avec poids marché 50% : {100*diff_50:+.1f} points sur {a['favori']}")
-        # Variation 3 : poids marché à 100%
-        if a.get("marche"):
-            p_100 = a["marche"]["p"]
-            diff_100 = p_100[a["favori"]] - a["affiche"][a["favori"]]
-            if abs(diff_100) > 0.02:
-                sensibilite["variations"].append(
-                    f"Avec poids marché 100% : {100*diff_100:+.1f} points sur {a['favori']}")
+            d50 = p_50[a["favori"]] - a["affiche"][a["favori"]]
+            if abs(d50) > 0.02: sensibilite["variations"].append(f"Avec poids marché 50% : {100*d50:+.1f} points sur {a['favori']}")
+            d100 = a["marche"]["p"][a["favori"]] - a["affiche"][a["favori"]]
+            if abs(d100) > 0.02: sensibilite["variations"].append(f"Avec poids marché 100% : {100*d100:+.1f} points sur {a['favori']}")
 
-    # 4. Risque de fragilité
     risque = {"score": 0, "niveau": "faible", "raisons": []}
     if a.get("h2h") and a["h2h"]["n"] < 3:
-        risque["score"] += 1
-        risque["raisons"].append(f"H2H limité ({a['h2h']['n']} matchs)")
-    pd = a.get("progression_dom"); pe = a.get("progression_ext")
-    if pd and pe and pd["classe"] == "down" and pe["classe"] == "down":
-        risque["score"] += 2
-        risque["raisons"].append("Les deux équipes en recul")
-    if pd and pd["classe"] == "down":
-        risque["score"] += 1
-        risque["raisons"].append(f"{dom} en recul")
-    if pe and pe["classe"] == "down":
-        risque["score"] += 1
-        risque["raisons"].append(f"{ext} en recul")
-    if risque["score"] >= 3:
-        risque["niveau"] = "élevé"
-    elif risque["score"] >= 2:
-        risque["niveau"] = "modéré"
+        risque["score"] += 1; risque["raisons"].append(f"H2H limité ({a['h2h']['n']} matchs)")
+    pd, pe = a.get("progression_dom"), a.get("progression_ext")
+    if pd and pe and pd["classe"]=="down" and pe["classe"]=="down":
+        risque["score"] += 2; risque["raisons"].append("Les deux équipes en recul")
+    if pd and pd["classe"]=="down": risque["score"] += 1; risque["raisons"].append(f"{dom} en recul")
+    if pe and pe["classe"]=="down": risque["score"] += 1; risque["raisons"].append(f"{ext} en recul")
+    if risque["score"] >= 3: risque["niveau"] = "élevé"
+    elif risque["score"] >= 2: risque["niveau"] = "modéré"
 
-    # 5. Scénario probable
     scenario_profil = {"description": ""}
     if a.get("marche"):
         p_nul = a["marche"]["p"]["N"]
-        if p_nul > 0.30:
-            scenario_profil["description"] = "Match avec forte probabilité de nul (> 30 %)"
-        elif a["confiance"] > 0.70:
-            scenario_profil["description"] = f"Match avec favori net ({100*a['confiance']:.0f} %)"
-        elif P.get("plus_2_5", 0) > 0.60:
-            scenario_profil["description"] = "Match probablement ouvert (> 60 % de chances de plus de 2,5 buts)"
-        else:
-            scenario_profil["description"] = "Match équilibré sans profil dominant"
+        if p_nul > 0.30: scenario_profil["description"] = "Match avec forte probabilité de nul (> 30 %)"
+        elif a["confiance"] > 0.70: scenario_profil["description"] = f"Match avec favori net ({100*a['confiance']:.0f} %)"
+        elif P.get("plus_2_5", 0) > 0.60: scenario_profil["description"] = "Match probablement ouvert (> 60 % de plus de 2,5 buts)"
+        else: scenario_profil["description"] = "Match équilibré sans profil dominant"
 
-    # 6. Valeur conditionnelle
     valeur_conditionnelle = {"issue": None, "description": ""}
     if a.get("desaccord") and a["max_desaccord"] >= 0.05:
-        res = a["desaccord"]
-        issue_max = max(res, key=lambda o: abs(res[o]))
-        ecart_max = res[issue_max]
+        res = a["desaccord"]; issue_max = max(res, key=lambda o: abs(res[o])); ecart_max = res[issue_max]
+        valeur_conditionnelle["issue"] = issue_max
         if ecart_max > 0:
-            valeur_conditionnelle["issue"] = issue_max
             valeur_conditionnelle["description"] = (f"Le modèle voit plus de chances que le marché sur l'issue {issue_max} "
                                                     f"(écart {100*ecart_max:+.1f} points)")
         else:
-            valeur_conditionnelle["issue"] = issue_max
             valeur_conditionnelle["description"] = (f"Le modèle voit moins de chances que le marché sur l'issue {issue_max} "
                                                     f"(écart {100*ecart_max:+.1f} points)")
 
-    return {"coherence": coherence, "asymetrie": asymetrie, "sensibilite": sensibilite,
-            "risque": risque, "scenario_profil": scenario_profil, "valeur_conditionnelle": valeur_conditionnelle}
+    return {"coherence":coherence,"asymetrie":asymetrie,"sensibilite":sensibilite,
+            "risque":risque,"scenario_profil":scenario_profil,"valeur_conditionnelle":valeur_conditionnelle}
 
 
 def diagnostic_global(analyses) -> Dict:
-    """
-    Pour l'ensemble des matchs :
-    - clusters : groupes de matchs par profil
-    - contexte_saison : cohérence des enjeux
-    - resume : statistiques agrégées
-    """
     if not analyses: return {"erreur": "aucune analyse"}
-
-    # Clustering par profil
     clusters = {"favori_net": [], "equilibre": [], "desaccord": [], "donnees_insuffisantes": []}
     for fid, a in analyses.items():
-        if not a.get("modele"):
-            clusters["donnees_insuffisantes"].append(fid); continue
-        if a.get("diverge"):
-            clusters["desaccord"].append(fid)
-        elif a["confiance"] >= 0.60 and abs(a["modele"]["ecart"]) >= 0.8:
-            clusters["favori_net"].append(fid)
-        else:
-            clusters["equilibre"].append(fid)
-
-    # Contexte saison
+        if not a.get("modele"): clusters["donnees_insuffisantes"].append(fid); continue
+        if a.get("diverge"): clusters["desaccord"].append(fid)
+        elif a["confiance"] >= 0.60 and abs(a["modele"]["ecart"]) >= 0.8: clusters["favori_net"].append(fid)
+        else: clusters["equilibre"].append(fid)
     contexte_saison = {"coherences": [], "incoherences": []}
     for fid, a in analyses.items():
         ed, ee = a.get("enjeu_dom"), a.get("enjeu_ext")
         if not ed or not ee: continue
-        # Incohérence : leader avec enjeu faible
         if ed["position"] == 1 and ed["score"] < 40:
-            contexte_saison["incoherences"].append(
-                f"{a['dom']} est leader mais enjeu faible ({ed['score']:.0f}/100)")
+            contexte_saison["incoherences"].append(f"{a['dom']} est leader mais enjeu faible ({ed['score']:.0f}/100)")
         if ee["position"] == 1 and ee["score"] < 40:
-            contexte_saison["incoherences"].append(
-                f"{a['ext']} est leader mais enjeu faible ({ee['score']:.0f}/100)")
-        # Incohérence : zone rouge avec enjeu faible
+            contexte_saison["incoherences"].append(f"{a['ext']} est leader mais enjeu faible ({ee['score']:.0f}/100)")
         if ed["detail"]["maintien"] == 100 and ed["score"] < 60:
-            contexte_saison["incoherences"].append(
-                f"{a['dom']} est en zone rouge mais enjeu modéré ({ed['score']:.0f}/100)")
+            contexte_saison["incoherences"].append(f"{a['dom']} est en zone rouge mais enjeu modéré ({ed['score']:.0f}/100)")
         if ee["detail"]["maintien"] == 100 and ee["score"] < 60:
-            contexte_saison["incoherences"].append(
-                f"{a['ext']} est en zone rouge mais enjeu modéré ({ee['score']:.0f}/100)")
-
-    # Résumé agrégé
-    resume = {"total": len(analyses), "avec_modele": sum(1 for a in analyses.values() if a.get("modele")),
-              "avec_divergence": sum(1 for a in analyses.values() if a.get("diverge")),
-              "confiance_moyenne": 0.0, "ecart_moyen": 0.0}
+            contexte_saison["incoherences"].append(f"{a['ext']} est en zone rouge mais enjeu modéré ({ee['score']:.0f}/100)")
+    resume = {"total":len(analyses),"avec_modele":sum(1 for a in analyses.values() if a.get("modele")),
+              "avec_divergence":sum(1 for a in analyses.values() if a.get("diverge")),
+              "confiance_moyenne":0.0,"ecart_moyen":0.0}
     if resume["avec_modele"] > 0:
         confs = [a["confiance"] for a in analyses.values() if a.get("modele")]
         ecarts = [abs(a["modele"]["ecart"]) for a in analyses.values() if a.get("modele")]
-        resume["confiance_moyenne"] = sum(confs)/len(confs)
-        resume["ecart_moyen"] = sum(ecarts)/len(ecarts)
-
-    return {"clusters": clusters, "contexte_saison": contexte_saison, "resume": resume}
+        resume["confiance_moyenne"] = sum(confs)/len(confs); resume["ecart_moyen"] = sum(ecarts)/len(ecarts)
+    return {"clusters":clusters,"contexte_saison":contexte_saison,"resume":resume}
 
 
 # ═══════════════════════════ VÉRIFICATION ═══════════════════════════
@@ -967,6 +998,8 @@ def phrase_match(dom, ext, a):
     if pe: p.append(pe)
     ph = phrase_h2h(dom, ext, a.get("h2h"))
     if ph: p.append(ph)
+    pp = phrase_performance(dom, a.get("perf_dom"), a.get("tier_adv_dom"))
+    if pp and a.get("tier_adv_dom"): p.append(pp)
     pd_, px = a.get("progression_dom"), a.get("progression_ext")
     if pd_ and pd_["classe"] != "flat": p.append(f"{dom} est {pd_['tendance']}.")
     if px and px["classe"] != "flat": p.append(f"{ext} est {px['tendance']}.")
@@ -998,10 +1031,10 @@ def phrase_calibration(cal, ecart):
 
 def phrase_trading(ops):
     if not ops: return "Aucun signal trading : modèle et marché alignés."
-    backs = [o for o in ops if o["type"]=="BACK"]; lays = [o for o in ops if o["type"]=="LAY"]
+    b = [o for o in ops if o["type"]=="BACK"]; l = [o for o in ops if o["type"]=="LAY"]
     p = []
-    if backs: p.append(f"{len(backs)} signal(s) BACK ({', '.join(o['issue'] for o in backs)}).")
-    if lays: p.append(f"{len(lays)} signal(s) LAY ({', '.join(o['issue'] for o in lays)}).")
+    if b: p.append(f"{len(b)} signal(s) BACK ({', '.join(o['issue'] for o in b)}).")
+    if l: p.append(f"{len(l)} signal(s) LAY ({', '.join(o['issue'] for o in l)}).")
     p.append("Signaux, pas recommandations.")
     return " ".join(p)
 
@@ -1021,47 +1054,6 @@ def _fake_h2h(hid,aid):
     return [m("2026-05-01",hid,aid,2,0),m("2025-11-01",aid,hid,0,1),m("2025-04-01",hid,aid,1,1),
             m("2024-10-01",aid,hid,1,3),m("2024-03-01",hid,aid,2,1)]
 
-def stats_coach(api, team_id, team_nom, date_ref, moyenne_pts_ligue):
-    """Bilan réel de l'entraîneur actuel depuis son arrivée dans le club."""
-    if not team_id: return None
-    try: cs = api._get("coachs",{"team":int(team_id)},TTL_LONG).get("response") or []
-    except Erreur: return None
-    if not cs: return None
-    c = cs[0]; debut = None
-    for car in (c.get("career") or []):
-        if (car.get("team") or {}).get("id") == team_id: debut = car.get("start"); break
-    ref = None
-    try: ref = datetime.fromisoformat(str(date_ref)[:10])
-    except (TypeError,ValueError): ref = datetime.now()
-    if debut:
-        try: from_date = datetime.fromisoformat(str(debut)[:10]).date().isoformat()
-        except (TypeError,ValueError): from_date = (ref-timedelta(days=365)).date().isoformat()
-    else: from_date = (ref-timedelta(days=365)).date().isoformat()
-    to_date = ref.date().isoformat()
-    try:
-        fx = api._get("fixtures",{"team":int(team_id),"from":from_date,"to":to_date,"status":"FT"},TTL_LONG).get("response",[]) or []
-    except Erreur: fx = []
-    oriented = []
-    for m in fx:
-        t = m.get("teams") or {}; g = m.get("goals") or {}
-        hn = (t.get("home") or {}).get("name"); an = (t.get("away") or {}).get("name")
-        gh, ga = g.get("home"), g.get("away")
-        if gh is None or ga is None: continue
-        if hn == team_nom: oriented.append((gh, ga))
-        elif an == team_nom: oriented.append((ga, gh))
-    bilan = bilan_matchs(oriented)
-    trophees = 0
-    try: trophees = len(api._get("trophies",{"coach":c.get("id")},TTL_LONG).get("response") or [])
-    except Erreur: trophees = 0
-    return {"nom":c.get("name","?"),"nationalite":c.get("nationality","?"),"arrivee":debut,
-            "depuis_ans":round((ref-datetime.fromisoformat(from_date)).days/365.25,1) if from_date else None,
-            "bilan":bilan,"indice":indice_coach(bilan,moyenne_pts_ligue) if bilan else None,"trophees":trophees}
-
-def indice_coach(bilan, moyenne_pts_ligue, k=COACH_K_PRUDENCE):
-    if not bilan or not bilan["n"]: return None
-    reg = (bilan["pts_par_match"]*bilan["n"] + moyenne_pts_ligue*k) / (bilan["n"] + k)
-    return round(max(0.0, min(100.0, 100.0*reg/3.0)), 1)
-
 def verifications():
     R = []
     def add(nom, ok, detail=""): R.append({"test":nom,"ok":bool(ok),"detail":str(detail)})
@@ -1079,7 +1071,27 @@ def verifications():
     P = M.predire("A","B")
     add("Modèle : chances somment à 100 %", P and abs(sum(P["chances"].values())-1)<1e-9)
     add("Modèle : delta positif renforce le domicile", M.predire("A","B",0.3)["chances"]["1"]>P["chances"]["1"])
+    add("Modèle : adversaires tracés", M.adversaires.get("A") and M.adversaires["A"][0]=="B")
     add("Historique insuffisant refusé", ModeleButs().predire("X","Y") is None)
+    b = bilan_matchs([(2,0),(1,1),(0,3),(2,1)])
+    add("Bilan : 2V 1N 1D = 1.75 pts/m", b and abs(b["pts_par_match"]-1.75)<1e-9, b["pts_par_match"] if b else "")
+    add("Bilan : taux victoire 50 %", b and b["taux_victoire"]==50.0)
+    add("Bilan : liste vide => None", bilan_matchs([]) is None)
+    add("Tiers : rank 1/6 = haut", tier_of(1,6)=="haut")
+    add("Tiers : rank 6/6 = bas", tier_of(6,6)=="bas")
+    add("Tiers : rank 3/6 = milieu", tier_of(3,6)=="milieu")
+    add("Tiers : rank absent => None", tier_of(None,6) is None)
+    rang = {"Fort":1,"Moyen":3,"Faible":6}
+    perf = performance_par_niveau(["Fort","Faible","Faible","Moyen"],[(0,2),(3,0),(2,0),(1,1)],rang,6)
+    add("Perf : 100 % de victoires vs bas", perf["bas"] and perf["bas"]["taux_victoire"]==100.0)
+    add("Perf : 0 % de victoires vs haut", perf["haut"] and perf["haut"]["taux_victoire"]==0.0)
+    add("Perf : adversaire non classé ignoré", performance_par_niveau(["Inconnu"],[(1,0)],rang,6)["haut"] is None)
+    ic_petit = indice_coach({"pts_par_match":3.0,"n":1}, 1.35)
+    ic_grand = indice_coach({"pts_par_match":3.0,"n":100}, 1.35)
+    add("Coach : petit échantillon tiré vers la ligue", ic_petit is not None and ic_petit < ic_grand,
+        f"{ic_petit} < {ic_grand}")
+    add("Coach : indice borné 0-100", 0 <= ic_grand <= 100, ic_grand)
+    add("Coach : bilan vide => None", indice_coach(None,1.35) is None)
     st_ = _fake_standings()
     ed = analyse_enjeu(st_,1,"League",2,2)
     add("Enjeu leader serré : course titre élevée", ed and ed["detail"]["titre"]>=70, ed["detail"] if ed else "None")
@@ -1095,6 +1107,7 @@ def verifications():
     add("Correctif enjeu positif si dom plus concerné", d_enj>0, f"{d_enj:+.3f}")
     add("Correctif enjeu borné", abs(d_enj)<=ENJEU_BORNE_CORRECTIF)
     add("Correctif enjeu désactivé => 0", correctif_enjeu(er,em,0.0)==0.0)
+    add("Moyenne pts classement calculée", abs(moyenne_pts_classement(table_classement(st_))-((40+38+25+24+12+10)/(6*10)))<1e-9)
     h = analyse_h2h(_fake_h2h(1,2),1,2,"2026-12-01")
     add("H2H : 4 victoires dom sur 5 (rôles inversés compris)", h and h["vict_dom"]==4 and h["n"]==5,
         f"{h['vict_dom']}/{h['n']}" if h else "None")
@@ -1107,10 +1120,10 @@ def verifications():
     se = {"yellow_par_match":2.3,"red_par_match":0.15,"played":20,"yellow":46,"red":3}
     add("Cartons : score élevé pour équipes nerveuses", risque_cartons(sd,se)["niveau"]=="élevé", risque_cartons(sd,se)["score"])
     po = profil_structural({"formation":"4-3-3","gf_avg":2.2,"ga_avg":1.0,"clean_sheets":6,"played":20})
-    pd_ = profil_structural({"formation":"5-4-1","gf_avg":0.8,"ga_avg":1.4,"clean_sheets":5,"played":20})
+    pb = profil_structural({"formation":"5-4-1","gf_avg":0.8,"ga_avg":1.4,"clean_sheets":5,"played":20})
     add("Profil : 4-3-3 ratio fort = offensif", po["profil"]=="offensif", po["profil"])
-    add("Profil : 5-4-1 ratio faible = bloc bas", pd_["profil"]=="bloc bas", pd_["profil"])
-    sc = scenario_match(po,pd_)
+    add("Profil : 5-4-1 ratio faible = bloc bas", pb["profil"]=="bloc bas", pb["profil"])
+    sc = scenario_match(po,pb)
     add("Scénario : offensif vs bloc bas = transitions", sc and sc["titre"]=="Match de transitions", sc["titre"] if sc else "")
     add("Erreur du hasard = ln(3)", abs(log_loss(1/3)-math.log(3))<1e-12)
     return R
