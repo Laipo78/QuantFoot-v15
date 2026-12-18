@@ -356,9 +356,7 @@ with tab1:
             recap = " · ".join(
                 f"**{a['dom']} — {a['ext']}** ({100*a['confiance']:.0f} %)" for _, a in top3
             )
-            st.info(
-                f"🏆 Top 3 confiance : {recap}  → détail dans l'onglet **② 🏆 Top 20 du jour**."
-            )
+            st.info(f"🏆 Top 3 confiance : {recap}  → détail dans l'onglet **② 🏆 Top 20 du jour**.")
 
     analyses = st.session_state.analyses or {}
     if not analyses:
@@ -562,4 +560,235 @@ with tab2:
         M = st.session_state.matchs
         st.markdown(f"**{st.session_state.source}** — {len(M)} matchs.")
         part = st.slider("Part de la saison pour apprendre", 40, 80, 60, 5) / 100
-        if st.button("Lancer le test", type="primary
+        if st.button("Lancer le test", type="primary", use_container_width=True):
+            cle = (code, saison, round(part,2), prudence, round(avantage,2), n_forme, doute, methode, round(poids,2),
+                   use_dc, use_split, demi_vie)
+            cache = st.session_state._verif_cache
+            if cle in cache:
+                st.session_state.verif = cache[cle]
+            else:
+                bar, txt = st.progress(0.0), st.empty()
+                V = qf.verifier_sur_saison(
+                    M, methode, poids, prudence, avantage, n_forme, doute, part,
+                    progression=lambda i,n:(bar.progress(min(1.0,i/n)), txt.text(f"Match {i} sur {n}")),
+                    rho=qf.DIXON_COLES_RHO if use_dc else 0.0, split_home_away=use_split)
+                cache[cle] = V; st.session_state.verif = V
+                bar.empty(); txt.empty()
+        V = st.session_state.verif
+        if V and not V.get("ok"): st.error(V.get("phrase"))
+        elif V and V.get("ok"):
+            st.markdown(f'<div class="enc {"v" if V["fusion_vs_cloture"]["etabli"] and V["qualite_cotes"]["positif"] else "r"}">'
+                        f'<b>{V["phrase"]}</b></div>', unsafe_allow_html=True)
+            k = st.columns(5)
+            k[0].metric("Notre modèle", f"{V['test']['modele']:.3f}")
+            k[1].metric("Bookmakers (début)", f"{V['test']['ouverture']:.3f}")
+            k[2].metric("Bookmakers (fin)", f"{V['test']['cloture']:.3f}")
+            k[3].metric("Modèle + bookmakers", f"{V['test']['fusion']:.3f}")
+            k[4].metric("Au hasard", f"{V['hasard']:.3f}")
+            def juge(p, lab):
+                cls = "v" if p["etabli"] else "r"
+                t = "notre méthode est réellement meilleure ici" if p["etabli"] else "la différence est trop petite pour être sûre"
+                st.markdown(f'<div class="enc {cls}"><b>{lab}</b> — diff {p["diff"]:.5f} (± {p["se"]:.5f}) : {t}.</div>', unsafe_allow_html=True)
+            juge(V["modele_vs_ouverture"], "Notre modèle vs premières cotes")
+            juge(V["modele_vs_cloture"], "Notre modèle vs dernières cotes")
+            juge(V["fusion_vs_cloture"], "Notre combinaison vs dernières cotes")
+            qc = V["qualite_cotes"]
+            st.markdown(f'<div class="enc {"v" if qc["positif"] else "r"}"><b>Cotes prises :</b> écart moyen {qc["moyenne"]:+.4f} (± {qc["se"]:.4f}) sur {qc["n"]} paris. '
+                        f'{"De façon mesurable." if qc["positif"] else "On ne peut pas le prouver."}</div>', unsafe_allow_html=True)
+            st.markdown("#### Tenons-nous nos promesses ?")
+            st.markdown(f'<div class="enc">{qf.phrase_calibration(V["calibration"], V["ecart_calibration"])}</div>', unsafe_allow_html=True)
+            st.dataframe([{"Quand on annonce":c["tranche"],"Matchs":c["n"],
+                           "Annoncé à":f"{100*c['annonce']:.0f} %","Arrivé":f"{100*c['observe']:.0f} %",
+                           "Écart":f"{100*c['ecart']:+.0f} pts","Fiable":"oui" if c["fiable"] else "non"} for c in V["calibration"]],
+                         use_container_width=True, hide_index=True)
+
+
+# ══════════════════════ ④ ══════════════════════
+with tab3:
+    st.markdown("### Comprendre, en onze phrases simples")
+    for cls, txt in [
+        ("","<b>1 · Une cote n'est pas une probabilité pure.</b> Si tu additionnes les trois cotes d'un match, tu dépasses toujours 100 %. Le surplus, c'est la part du bookmaker."),
+        ("","<b>2 · On regarde les changements en proportion.</b> Passer de 20 % à 25 % et de 40 % à 50 %, ce n'est pas le même mouvement."),
+        ("a","<b>3 · Les premières et les dernières cotes ne disent pas la même chose.</b> Les dernières ont absorbé toutes les nouvelles."),
+        ("p",f"<b>4 · Les bookmakers voient des choses que nos chiffres ne voient pas.</b> On leur laisse {100*poids:.0f} % de la décision."),
+        ("r","<b>5 · Quand on n'est pas d'accord avec eux, ce n'est pas une bonne affaire.</b> C'est plutôt le signe qu'ils savent quelque chose qui nous manque."),
+        ("v","<b>6 · Les anciennes rencontres comptent, mais peu.</b> Une rivalité de 2019 ne ressemble pas à celle d'aujourd'hui."),
+        ("c","<b>7 · Ce qu'une équipe a à jouer change son match.</b> Mais on ne mesure pas ici de combien : on le montre, on ne l'utilise pas par défaut."),
+        ("c","<b>8 · Le palmarès d'un entraîneur n'est pas son talent.</b> On affiche un constat, pas une note."),
+        ("c","<b>9 · Une équipe peut être forte contre les petits et faible contre les gros.</b> On te montre ses résultats séparés."),
+        ("a","<b>10 · Quand les cotes bougent, c'est qu'une information est arrivée.</b> Mais les cotes ne disent pas laquelle."),
+        ("r","<b>11 · Tu ne peux pas être plus rapide que le marché.</b> Quand tu vois le mouvement, l'information est déjà dans le prix."),
+        ("","<b>Ici, on n'encourage aucun pari.</b> L'application explique et mesure."),
+    ]:
+        st.markdown(f'<div class="enc {cls}">{txt}</div>', unsafe_allow_html=True)
+
+
+# ══════════════════════ ⑤ ══════════════════════
+with tab4:
+    st.markdown("### Le match en profondeur")
+    analyses = st.session_state.analyses or {}
+    opts = {str(fid): f"{a['dom']} — {a['ext']}" for fid,a in analyses.items() if a.get("modele")}
+    if not opts:
+        st.info("Analyse d'abord des matchs dans l'onglet ①."); st.stop()
+    sel = st.selectbox("Choisis un match", list(opts), format_func=lambda k: opts[k])
+    a = analyses[int(sel)]; meta = a.get("_meta") or {}
+
+    st.markdown("#### Qui gagne contre qui ?")
+    c1, c2 = st.columns(2)
+    for col, nom, perf, tier, adv in ((c1,a["dom"],a.get("perf_dom"),a.get("tier_adv_dom"),a["ext"]),
+                                      (c2,a["ext"],a.get("perf_ext"),a.get("tier_adv_ext"),a["dom"])):
+        with col:
+            if perf and any(perf.values()):
+                col.markdown(f"**{nom}** — l'adversaire ({adv}) est dans le {tier or '?'} du championnat")
+                for t in qf.TIERS:
+                    b = perf[t]
+                    lib = {"haut":"contre les grosses équipes","milieu":"contre les équipes moyennes","bas":"contre les petites équipes"}[t]
+                    if b:
+                        marque = " ◀ c'est le cas aujourd'hui" if t == tier else ""
+                        col.caption(f"{lib} : {b['taux_victoire']:.0f} % de victoires, {b['pts_par_match']:.1f} pt/match ({b['n']} matchs){marque}")
+                    else: col.caption(f"{lib} : pas assez de matchs")
+            else: col.info(f"Pas assez de matchs pour juger {nom}.")
+
+    st.markdown("#### Ce que chaque équipe a à jouer")
+    ed, ee = a.get("enjeu_dom"), a.get("enjeu_ext")
+    if ed or ee:
+        c1, c2 = st.columns(2)
+        for col, nom, e in ((c1,a["dom"],ed),(c2,a["ext"],ee)):
+            with col:
+                if e:
+                    col.metric(nom, f"{e['score']:.0f}/100", help=e["libelle"])
+                    col.caption(f"{e['libelle']} · {e['position']}ᵉ, {e['points']} pts, {e['matchs_restants']} matchs restants")
+                else: col.info(f"Classement indisponible pour {nom}.")
+        st.markdown(f'<div class="enc c">{qf.phrase_enjeu(a["dom"],a["ext"],ed,ee) or "On ne peut pas juger l\'enjeu."}</div>',
+                    unsafe_allow_html=True)
+
+    st.markdown("#### Forme du moment")
+    c1, c2 = st.columns(2)
+    for col, nom, pr in ((c1,a["dom"],a.get("progression_dom")),(c2,a["ext"],a.get("progression_ext"))):
+        with col:
+            if pr:
+                col.metric(nom, pr["tendance"], delta=f"{pr['delta_pts']:+.1f} pt/match",
+                           delta_color="normal" if pr["delta_pts"]>=0 else "inverse")
+                col.caption(f"{pr['recent']['pts_par_match']:.1f} pt/match sur {pr['n']} derniers, contre {pr['precedent']['pts_par_match']:.1f} avant")
+            else: col.info(f"Pas assez de matchs pour juger {nom}.")
+
+    st.markdown("#### Leurs anciennes rencontres")
+    hh = a.get("h2h")
+    if hh:
+        st.markdown(f'<div class="enc p"><b>{hh["vict_dom"]} – {hh["nuls"]} – {hh["vict_ext"]}</b> sur {hh["n"]} rencontres. '
+                    f'Buts moyens : {hh["buts_dom_par_match"]} pour {a["dom"]}, {hh["buts_ext_par_match"]} pour {a["ext"]}.</div>',
+                    unsafe_allow_html=True)
+        for d in hh["derniers"]: st.caption(f"{d['date']} · {a['dom']} {d['score']} {a['ext']}")
+    else: st.info("Ces deux équipes ne se sont pas rencontrées récemment.")
+
+    appr = (st.session_state.approfondi or {}).get(int(sel))
+    if st.button("Voir entraîneurs, style de jeu et cartons", type="primary"):
+        api = st.session_state.get("_api") or qf.ApiFootball(CLE)
+        moy = a.get("_moy_pts") or qf.MOYENNE_LIGUE
+        with st.spinner("Lecture des statistiques…"):
+            appr = qf.charger_approfondi(api, st.session_state.get("_modele"), a["dom"], a["ext"],
+                                         meta.get("hid"), meta.get("aid"), meta.get("lid"), meta.get("sea"),
+                                         date_ref=a.get("date") or str(date.today()), moyenne_pts=moy,
+                                         utiliser_h2h=utiliser_h2h, poids_h2h=poids_h2h)
+            st.session_state.approfondi = {**(st.session_state.approfondi or {}), int(sel): appr}
+    if appr:
+        st.markdown("#### Les entraîneurs")
+        c1, c2 = st.columns(2)
+        for col, nom, c in ((c1,a["dom"],appr.get("coach_dom")),(c2,a["ext"],appr.get("coach_ext"))):
+            with col:
+                if c and c.get("indice") is not None:
+                    col.metric(f"{nom} : {c['nom']}", f"{c['indice']:.0f}/100")
+                    b = c["bilan"]
+                    col.caption(f"En poste depuis {c['depuis_ans']} an(s) · {b['victoires']}V {b['nuls']}N {b['defaites']}D · {b['pts_par_match']:.2f} pts/match · {c['trophees']} trophée(s)")
+                    col.progress(min(1.0, c["indice"]/100))
+                else: col.info(f"Entraîneur de {nom} : information indisponible.")
+        st.markdown("#### Style de jeu")
+        c1, c2 = st.columns(2)
+        for col, nom, pf in ((c1,a["dom"],appr["profil_dom"]),(c2,a["ext"],appr["profil_ext"])):
+            with col:
+                if pf:
+                    col.markdown(f"**{nom}** joue {pf['profil']}")
+                    col.caption(pf["desc"]); col.caption(f"Formation : {pf['formation']}")
+                else: col.info(f"Stats insuffisantes pour {nom}.")
+        if appr.get("scenario"):
+            sc = appr["scenario"]
+            st.markdown(f'<div class="enc p"><b>Scénario probable : {sc["titre"]}.</b> {sc["description"]}</div>',
+                        unsafe_allow_html=True)
+        st.markdown("#### Risque de cartons")
+        rc = appr.get("cartons")
+        if rc:
+            st.markdown(f'<div class="risk {rc["classe"]}"><b style="min-width:150px">Risque {rc["niveau"]}</b>'
+                        f'<div class="jauge"><i style="width:{rc["score"]:.0f}%"></i></div><b>{rc["score"]:.0f}/100</b></div>',
+                        unsafe_allow_html=True)
+            st.caption(f"Cartons jaunes/match : {a['dom']} {rc['jaunes_dom']} · {a['ext']} {rc['jaunes_ext']} · "
+                       f"rouges : {rc['rouges_dom']} / {rc['rouges_ext']}.")
+
+
+# ══════════════════════ ⑥ ══════════════════════
+with tab5:
+    st.markdown("### Ce qu'il faut surveiller aujourd'hui")
+    analyses = st.session_state.analyses or {}
+    if not analyses:
+        st.info("Analyse d'abord des matchs dans l'onglet ①."); st.stop()
+    st.markdown("#### Match par match")
+    for fid, a in analyses.items():
+        if not a.get("modele"): continue
+        dom, ext = a["dom"], a["ext"]
+        diag = qf.diagnostic_match(a, dom, ext, st.session_state.get("_modele"),
+                                   utiliser_h2h, poids_h2h, utiliser_enjeu, poids_enjeu, methode, poids)
+        with st.expander(f"**{dom} — {ext}**"):
+            st.markdown('<div class="diag-section"><h4>1. Cohérence</h4>', unsafe_allow_html=True)
+            if diag["coherence"]["contradictions"]:
+                for c in diag["coherence"]["contradictions"]:
+                    st.markdown(f'<div class="enc r">⚠ {c}</div>', unsafe_allow_html=True)
+            else: st.markdown('<div class="enc v">✓ Rien ne se contredit.</div>', unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            st.markdown('<div class="diag-section"><h4>2. Pourquoi notre avis diffère</h4>', unsafe_allow_html=True)
+            if diag["asymetrie"]["variable_dominante"]:
+                st.markdown(f"**Cause principale :** {diag['asymetrie']['variable_dominante']}")
+            st.markdown(diag["asymetrie"]["explication"] or "Pas de différence notable.")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            st.markdown('<div class="diag-section"><h4>3. Sensibilité aux réglages</h4>', unsafe_allow_html=True)
+            if diag["sensibilite"]["variations"]:
+                for v in diag["sensibilite"]["variations"]: st.markdown(f"- {v}")
+            else: st.caption("Non : le pronostic reste stable.")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            st.markdown(f'<div class="diag-section"><h4>4. Risque</h4><p><b>Niveau :</b> {diag["risque"]["niveau"]} ({diag["risque"]["score"]}/4)</p>', unsafe_allow_html=True)
+            for r in diag["risque"]["raisons"]: st.markdown(f"- {r}")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            st.markdown(f'<div class="diag-section"><h4>5. Scénario</h4><p>{diag["scenario_profil"]["description"] or "Difficile à dire."}</p></div>', unsafe_allow_html=True)
+
+            st.markdown('<div class="diag-section"><h4>6. Où est le désaccord ?</h4>', unsafe_allow_html=True)
+            if diag["valeur_conditionnelle"]["issue"]: st.markdown(diag["valeur_conditionnelle"]["description"])
+            else: st.caption("Aucun : nous et les bookmakers sommes d'accord.")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown("---")
+    st.markdown("#### Vue d'ensemble")
+    glob = qf.diagnostic_global(analyses)
+    if glob.get("erreur"): st.error(glob["erreur"])
+    else:
+        r = glob["resume"]
+        st.markdown(f"**{r['total']} matchs** · {r['avec_modele']} avec pronostic · {r['avec_divergence']} en désaccord avec les bookmakers")
+        st.markdown(f"Sûreté moyenne : **{100*r['confiance_moyenne']:.0f} %** · écart moyen : **{r['ecart_moyen']:.2f} but**")
+        cl = glob["clusters"]
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Favori clair", len(cl["favori_net"]))
+        c2.metric("Match serré", len(cl["equilibre"]))
+        c3.metric("Désaccord bookmakers", len(cl["desaccord"]))
+        c4.metric("Données insuffisantes", len(cl["donnees_insuffisantes"]))
+        if cl["desaccord"]:
+            st.markdown("##### Désaccords avec les bookmakers")
+            for fid in cl["desaccord"][:5]:
+                aa = analyses[fid]
+                st.caption(f"- {aa['dom']} — {aa['ext']} : écart de {100*aa['max_desaccord']:.0f} points")
+        ctx = glob["contexte_saison"]
+        if ctx["incoherences"]:
+            st.markdown("##### Incohérences de contexte")
+            for inc in ctx["incoherences"]: st.markdown(f'<div class="enc a">⚠ {inc}</div>', unsafe_allow_html=True)
+        else:
+            st.markdown('<div class="enc v">✓ Rien de bizarre : les enjeux correspondent aux classements.</div>', unsafe_allow_html=True)
