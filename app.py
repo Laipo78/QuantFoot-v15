@@ -351,6 +351,11 @@ with tab1:
         bar.empty(); txt.empty()
         st.session_state.analyses = analyses; st.session_state["_modele"] = modele
         st.success(f"{sum(1 for a in analyses.values() if a['modele'])} pronostics calculés.")
+                top3 = sorted([(fid, a) for fid, a in analyses.items() if a.get("modele")],
+                      key=lambda x: x[1]["confiance"], reverse=True)[:3]
+        if top3:
+            recap = " · ".join(f"**{a['dom']} — {a['ext']}** ({100*a['confiance']:.0f} %)" for _, a in top3)
+            st.info(f"🏆 Top 3 confiance : {recap}  → détail dans l'onglet **② 🏆 Top 20 du jour**.")
 
     analyses = st.session_state.analyses or {}
     if not analyses:
