@@ -4,10 +4,10 @@ QuantFoot v16.0 — moteur v15.1 + améliorations mesurables.
 NOUVEAU :
   - Correction Dixon-Coles (rho) : chances_depuis_lambdas(..., rho=-0.08)
   - Pondération temporelle de la forme (demi-vie 60 jours par défaut)
-  - Split domicile/extérieur optionnel (ModeleButs(..., split_home_away=True))
+  - Split domicile/extérieur optionnel
   - Endpoint injuries + impact_blessures() + delta dans analyser_match
-  - Endpoints batch : cotes_ligue_jour / blessures_ligue_jour (API-Football 3.9)
-  - verifications() étendu (~35 tests)
+  - Endpoints batch : cotes_ligue_jour / blessures_ligue_jour
+  - verifications() étendu
 
 CONSERVÉ : contrat public v10-v15.1, aucune recommandation de mise.
 """
@@ -1121,7 +1121,6 @@ def verifier_sur_saison(M, methode, poids, prudence, avantage, n_forme, doute, p
 # ═══════════════════════════ VÉRIFICATIONS INTERNES ═══════════════════════════
 
 def verifications():
-    """Tests rapides pour vérifier que le moteur fonctionne."""
     tests = []
     def t(nom, ok, detail=""):
         tests.append({"nom": nom, "ok": bool(ok), "detail": str(detail)})
