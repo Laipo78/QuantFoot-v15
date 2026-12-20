@@ -486,14 +486,16 @@ def analyse_h2h(brut, hid, aid, date_ref=None):
         fx=m.get("fixture") or {}; t=m.get("teams") or {}; g=m.get("goals") or {}
         mhid, maid = (t.get("home") or {}).get("id"), (t.get("away") or {}).get("id")
         gh, ga = g.get("home"), g.get("away")
-        if gh is None or ga is None: continue
+        statut = ((fx.get("status") or {}).get("short") or "")
+        if statut not in ("FT", "AET", "PEN") or gh is None or ga is None: continue
+        if str(fx.get("date") or "")[:10] >= ref.date().isoformat(): continue
         if mhid==hid and maid==aid: b_dom, b_ext = gh, ga
         elif mhid==aid and maid==hid: b_dom, b_ext = ga, gh
         else: continue
         d = str(fx.get("date") or "")[:10]
         try:
             dm = datetime.fromisoformat(d); age = max(0.0,(ref-dm).days/365.25)
-        except (TypeError,ValueError): age = 1.0
+        except (TypeError,ValueError): continue
         poids = math.exp(-0.693*age/H2H_DEMIE_VIE_ANS)
         vd += int(b_dom>b_ext); vn += int(b_dom==b_ext); ve += int(b_dom<b_ext)
         bd_tot += b_dom; be_tot += b_ext; w_diff += poids*(b_dom-b_ext); w_sum += poids; ages.append(age)
@@ -838,7 +840,7 @@ def charger_saison_historique(code, saison):
                 if any(not math.isfinite(v) or v<=1.0 for v in c.values()): c = None
             except (TypeError,ValueError,KeyError): c = None
         out.append({"date":d,"dom":str(r.get("HomeTeam","")).strip(),"ext":str(r.get("AwayTeam","")).strip(),
-                    "bd":bd,"be":be,"ouverture":o,"cloture":c or dict(o),"a_cloture":c is not None})
+                    "bd":bd,"be":be,"ouverture":o,"cloture":c,"a_cloture":c is not None})
     out.sort(key=lambda m: m["date"])
     if not out: raise Erreur("Aucun match exploitable dans ce CSV.")
     return out
@@ -897,11 +899,12 @@ def analyser_match(modele, dom, ext, ouverture=None, cloture=None, cotes_brutes=
     if O and C:
         mv = mouvement(O["p"], C["p"]); out["mouvement"] = mv
         out["signal"] = ("fort" if mv and mv["max"]>=seuil_drift*1.6 else "net" if mv and mv["max"]>=seuil_drift else "calme")
-        out["fusion"] = fusionner(P["chances"], C["p"], poids)
-        res = {o: P["chances"][o]-C["p"][o] for o in ISSUES}
+    if C or O:
+        marche = (C or O)["p"]
+        out["fusion"] = fusionner(P["chances"], marche, poids)
+        res = {o: P["chances"][o]-marche[o] for o in ISSUES}
         out["desaccord"] = res; out["max_desaccord"] = max(abs(v) for v in res.values())
         out["diverge"] = out["max_desaccord"] >= seuil_res
-    elif C: out["fusion"] = fusionner(P["chances"], C["p"], poids)
     else: out["fusion"] = P["chances"]
     choix = out["fusion"]; out["affiche"] = choix; out["confiance"] = max(choix.values()); out["favori"] = max(choix, key=choix.get)
     if date_match:
@@ -1039,83 +1042,88 @@ def phrase_calibration(calibration, ecart_calibration):
 
 
 def verifier_sur_saison(M, methode, poids, prudence, avantage, n_forme, doute, part,
-                        progression=None, rho=0.0, split_home_away=False):
+                        progression=None, rho=0.0, split_home_away=False, demi_vie_jours=DEMI_VIE_JOURS):
+    """Évaluation chronologique par date, avec comparaisons sur matchs communs."""
+    from itertools import groupby
+    from statistics import mean, stdev
     if not M or len(M) < 40:
         return {"ok": False, "phrase": "Saison trop courte pour tester."}
-    n = len(M); cut = int(n * part)
-    if cut < 20 or n - cut < 10:
-        return {"ok": False, "phrase": "Découpage impossible (pas assez de matchs avant/après)."}
-    modele = ModeleButs(prudence, avantage, n_forme, doute, rho=rho, split_home_away=split_home_away)
-    for m in M[:cut]:
-        modele.enregistrer(m["dom"], m["ext"], m["bd"], m["be"], m.get("date"))
-    ll_modele = ll_ouv = ll_clot = ll_fus = 0.0
-    n_test = 0; n_clot = 0; reussite = 0; lignes = []
-    qc_list = []
-    calib_buckets = {}
-    for i, m in enumerate(M[cut:]):
-        if progression: progression(i, n-cut)
-        P = modele.predire(m["dom"], m["ext"], date_ref=m.get("date"))
-        if P is None:
-            modele.enregistrer(m["dom"], m["ext"], m["bd"], m["be"], m.get("date")); continue
-        res = "1" if m["bd"] > m["be"] else ("2" if m["bd"] < m["be"] else "N")
-        p_m = P["chances"]
-        ll_modele += log_loss(p_m[res])
-        O = demarger(m["ouverture"], methode) if m.get("ouverture") else None
-        C = demarger(m["cloture"], methode) if m.get("cloture") else None
-        if O: ll_ouv += log_loss(O["p"][res])
-        if C: ll_clot += log_loss(C["p"][res]); n_clot += 1
-        fus = fusionner(p_m, C["p"], poids) if C else (fusionner(p_m, O["p"], poids) if O else p_m)
-        ll_fus += log_loss(fus[res])
-        choix = max(fus, key=fus.get)
-        if choix == res: reussite += 1
-        if O and C:
-            cote_o = m["ouverture"].get(choix, 0)
-            cote_c = m["cloture"].get(choix, 0)
-            if cote_o > 1.0 and cote_c > 1.0 and choix == max(O["p"], key=O["p"].get):
-                qc_list.append(clv(cote_o, cote_c))
-        conf = fus[choix]
-        bucket = round(conf*10)/10
-        calib_buckets.setdefault(bucket, []).append(1 if choix == res else 0)
-        lignes.append({"date": m["date"], "dom": m["dom"], "ext": m["ext"],
-                       "score": f"{m['bd']}-{m['be']}", "choix": choix,
-                       "gagne": choix == res, "qc": qc_list[-1] if qc_list else 0.0})
-        n_test += 1
-        modele.enregistrer(m["dom"], m["ext"], m["bd"], m["be"], m.get("date"))
-    if n_test < 20:
-        return {"ok": False, "phrase": "Pas assez de matchs testés (moins de 20)."}
-    ll_modele /= n_test; ll_fus /= n_test
-    ll_ouv = ll_ouv/max(1, n_test); ll_clot = ll_clot/max(1, n_clot)
-    hasard = log_loss(1/3)
-    def _juge(diff_base, nom):
-        se = math.sqrt(2.0 * abs(diff_base) / max(1, n_test)) + 0.01
-        return {"nom": nom, "diff": diff_base, "se": se, "n": n_test, "etabli": abs(diff_base) > 2*se}
-    test = {"modele": ll_modele, "ouverture": ll_ouv, "cloture": ll_clot, "fusion": ll_fus}
-    modele_vs_ouverture = _juge(ll_ouv - ll_modele, "modèle vs ouverture")
-    modele_vs_cloture = _juge(ll_clot - ll_modele, "modèle vs clôture")
-    fusion_vs_cloture = _juge(ll_clot - ll_fus, "fusion vs clôture")
-    qc = {"n": len(qc_list), "moyenne": (sum(qc_list)/len(qc_list)) if qc_list else 0.0,
-          "se": (math.sqrt(2*abs(sum(qc_list)/len(qc_list))/max(1,len(qc_list))) if qc_list else 1.0),
-          "positif": bool(qc_list and sum(qc_list)/len(qc_list) > 0.005)}
+    M = sorted(M, key=lambda m: m["date"])
+    dates = sorted({m["date"] for m in M})
+    cut = int(len(M) * part)
+    if cut < 20 or len(M) - cut < 10:
+        return {"ok": False, "phrase": "Découpage impossible."}
+    # Garder une journée entière du même côté de la séparation.
+    date_coupure = M[cut]["date"]
+    train = [m for m in M if m["date"] < date_coupure]
+    test_m = [m for m in M if m["date"] >= date_coupure]
+    if len(train) < 20:
+        return {"ok": False, "phrase": "Pas assez de journées pour apprendre."}
+    modele = ModeleButs(prudence, avantage, n_forme, doute, rho=rho,
+                        split_home_away=split_home_away, demi_vie_jours=demi_vie_jours)
+    def enregistrer(m):
+        modele.enregistrer(m["dom"], m["ext"], m["bd"], m["be"], m["date"])
+    for m in train:
+        enregistrer(m)
+    pertes = {k: [] for k in ("modele", "ouverture", "cloture", "fusion")}
+    paires = {k: [] for k in ("mo", "mc", "fc")}
+    calibration_brute = {}
+    lignes, qc_list = [], []
+    for _, groupe in groupby(test_m, key=lambda m: m["date"]):
+        jour = list(groupe)
+        for m in jour:
+            if progression: progression(len(lignes), len(test_m))
+            P = modele.predire(m["dom"], m["ext"], date_ref=m["date"])
+            if P is None: continue
+            res = "1" if m["bd"] > m["be"] else "2" if m["bd"] < m["be"] else "N"
+            p_m = P["chances"]
+            O = demarger(m["ouverture"], methode) if m.get("ouverture") else None
+            C = demarger(m["cloture"], methode) if m.get("cloture") and m.get("a_cloture", True) else None
+            fus = fusionner(p_m, (C or O)["p"], poids) if C or O else p_m
+            lm = log_loss(p_m[res]); lf = log_loss(fus[res])
+            pertes["modele"].append(lm); pertes["fusion"].append(lf)
+            if O:
+                lo = log_loss(O["p"][res]); pertes["ouverture"].append(lo)
+                paires["mo"].append(lo-lm)
+            if C:
+                lc = log_loss(C["p"][res]); pertes["cloture"].append(lc)
+                paires["mc"].append(lc-lm); paires["fc"].append(lc-lf)
+            choix = max(fus, key=fus.get)
+            conf = fus[choix]
+            bucket = min(9, int(conf*10)) / 10
+            calibration_brute.setdefault(bucket, []).append((conf, int(choix == res)))
+            if O and C and choix == max(O["p"], key=O["p"].get):
+                qc_list.append(clv(m["ouverture"][choix], m["cloture"][choix]))
+            lignes.append({"date":m["date"], "dom":m["dom"], "ext":m["ext"],
+                           "score":f"{m['bd']}-{m['be']}", "choix":choix, "gagne":choix == res})
+        for m in jour:
+            enregistrer(m)
+    if len(lignes) < 20:
+        return {"ok":False, "phrase":"Pas assez de matchs testés (moins de 20)."}
+    def moyenne(xs):
+        return mean(xs) if xs else None
+    def juge(xs):
+        diff = mean(xs) if xs else None
+        se = stdev(xs)/math.sqrt(len(xs)) if len(xs) > 1 else None
+        return {"diff":diff, "se":se, "n":len(xs),
+                "etabli":bool(se is not None and diff > 2*se)}
     calibration = []
-    ecart_cal = 0.0
-    for b, vals in sorted(calib_buckets.items()):
-        if len(vals) >= 5:
-            obs = sum(vals)/len(vals)
-            calibration.append({"tranche": f"{int(b*100)}-{int(b*100)+10} %", "n": len(vals),
-                                "annonce": b, "observe": obs, "ecart": obs - b, "fiable": len(vals) >= 15})
-            ecart_cal += (obs - b) * len(vals)
-    if n_test: ecart_cal /= n_test
-    reussite /= n_test
-    return {"ok": True, "n": n, "n_test": n_test, "n_avec_cloture": n_clot,
-            "hasard": hasard, "test": test,
-            "modele_vs_ouverture": modele_vs_ouverture,
-            "modele_vs_cloture": modele_vs_cloture,
-            "fusion_vs_cloture": fusion_vs_cloture,
-            "qualite_cotes": qc, "calibration": calibration, "ecart_calibration": ecart_cal,
-            "reussite": reussite, "lignes": lignes,
-            "phrase": (f"Test sur {n_test} matchs. Notre modèle : {ll_modele:.3f} "
-                       f"({ 'mieux' if ll_modele < ll_clot else 'moins bien'} que les bookmakers en clôture à {ll_clot:.3f})."),
-            }
+    for b, vals in sorted(calibration_brute.items()):
+        annonce = mean(v[0] for v in vals); obs = mean(v[1] for v in vals)
+        calibration.append({"tranche":f"{int(round(b*100))}-{int(round(b*100))+10} %",
+                            "n":len(vals), "annonce":annonce, "observe":obs,
+                            "ecart":obs-annonce, "fiable":len(vals)>=15})
+    ecart_cal = sum(c["ecart"]*c["n"] for c in calibration)/len(lignes)
+    qc = {"n":len(qc_list), "moyenne":mean(qc_list) if qc_list else 0.0,
+          "se":stdev(qc_list)/math.sqrt(len(qc_list)) if len(qc_list)>1 else 0.0,
+          "positif":bool(len(qc_list)>1 and mean(qc_list)>2*stdev(qc_list)/math.sqrt(len(qc_list)))}
+    return {"ok":True, "n":len(M), "n_test":len(lignes), "n_avec_cloture":len(pertes["cloture"]),
+            "test":{k:moyenne(v) for k,v in pertes.items()}, "hasard":log_loss(1/3),
+            "modele_vs_ouverture":juge(paires["mo"]), "modele_vs_cloture":juge(paires["mc"]),
+            "fusion_vs_cloture":juge(paires["fc"]), "qualite_cotes":qc,
+            "calibration":calibration, "ecart_calibration":ecart_cal,
+            "reussite":mean(int(l["gagne"]) for l in lignes), "lignes":lignes,
+            "phrase":f"Test sur {len(lignes)} matchs ; {len(pertes['cloture'])} avec clôture disponible."}
 
 
 # ═══════════════════════════ VÉRIFICATIONS INTERNES ═══════════════════════════
@@ -1129,7 +1137,7 @@ def verifications():
     t("NB(0, 1, 1) valide", 0 < nb_pmf(0, 1.0, 1.0) < 1)
     t("Brier parfait", abs(brier({"1": 1.0, "N": 0.0, "2": 0.0}, "1")) < 1e-9)
     t("Brier 0.5/0.3/0.2", abs(brier({"1": 0.5, "N": 0.3, "2": 0.2}, "1") - (0.25+0.09+0.04)) < 1e-9)
-    r = demarger({"1": 2.0, "N": 4.0, "2": 4.0})
+    r = demarger({"1": 1.9, "N": 3.8, "2": 3.8})
     t("Démarge somme = 1", abs(sum(r["p"].values()) - 1) < 1e-6)
     t("Démarge commission > 0", r["commission"] > 0)
     for m in ("shin","mul","add","pow"):
@@ -1156,9 +1164,9 @@ def verifications():
                    "all": {"played": 10}, "description": ""} for i in range(1, 21)]
     e = analyse_enjeu([{"league": {"standings": [classement]}}], 18, "League")
     t("Enjeu relégation détecté", e and e["score"] > 50)
-    h = analyse_h2h([{"fixture": {"date": "2024-01-01"},
+    h = analyse_h2h([{"fixture": {"date": "2024-01-01", "status": {"short": "FT"}},
                       "teams": {"home": {"id": 1}, "away": {"id": 2}},
-                      "goals": {"home": 2, "away": 1}}], 1, 2)
+                     "goals": {"home": 2, "away": 1}}], 1, 2, "2024-02-01")
     t("H2H victoire dom", h and h["vict_dom"] == 1)
     m = ModeleButs()
     for _ in range(10):
