@@ -3,6 +3,7 @@ QuantFoot v18 — Interface Streamlit (SANS cotes).
 Le modèle est pur : basé uniquement sur les données sportives.
 ① Matchs du jour · ② Le modèle a-t-il raison ? · ③ Comprendre · ④ Le match en profondeur · ⑤ Fiabilité & alertes
 """
+import json
 import math
 from datetime import date
 
